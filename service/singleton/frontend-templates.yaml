@@ -3,7 +3,7 @@
   repository: "https://github.com/lsjnb/admin-frontend"
   author: "lsjnb"
   version: "v2.14.0-0"
-  sha256: "43a20665c280476b6611bb9da25d21171bd853e37b1cf750fffe705c93a5979c"
+  sha256: "6c9bbdbac7c22152e5a33ffc15b924f265925b086b9d72885821d10d0ccaf510"
   is_admin: true
   is_official: true
 - path: "user-dist"
