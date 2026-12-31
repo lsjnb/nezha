@@ -3,10 +3,11 @@ package controller
 import (
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jinzhu/copier"
+	"gorm.io/gorm"
 
 	"github.com/lsjnb/nezha/model"
 	"github.com/lsjnb/nezha/service/singleton"
@@ -23,15 +24,11 @@ import (
 // @Success 200 {object} model.CommonResponse[[]model.AlertRule]
 // @Router /alert-rule [get]
 func listAlertRule(c *gin.Context) ([]*model.AlertRule, error) {
-	singleton.AlertsLock.RLock()
-	defer singleton.AlertsLock.RUnlock()
-
-	var ar []*model.AlertRule
-	if err := copier.Copy(&ar, &singleton.Alerts); err != nil {
-		return nil, err
-	}
-	return ar, nil
+	return singleton.CopyAlertRules(), nil
 }
+
+// alertRuleWriteMu serializes alert rule writes with server deletion cleanup.
+var alertRuleWriteMu sync.Mutex
 
 // Add Alert Rule
 // @Summary Add Alert Rule
@@ -45,6 +42,8 @@ func listAlertRule(c *gin.Context) ([]*model.AlertRule, error) {
 // @Success 200 {object} model.CommonResponse[uint64]
 // @Router /alert-rule [post]
 func createAlertRule(c *gin.Context) (uint64, error) {
+	alertRuleWriteMu.Lock()
+	defer alertRuleWriteMu.Unlock()
 	var arf model.AlertRuleForm
 	var r model.AlertRule
 
@@ -64,6 +63,11 @@ func createAlertRule(c *gin.Context) (uint64, error) {
 	r.TriggerMode = arf.TriggerMode
 	r.Enable = &enable
 
+	// Before normalization, which drops unknown task IDs and so let them
+	// through while another user's were refused.
+	if err := checkTriggerTaskReferences(c, nil, r.FailTriggerTasks, r.RecoverTriggerTasks); err != nil {
+		return 0, err
+	}
 	if err := validateRule(c, &r); err != nil {
 		return 0, err
 	}
@@ -89,6 +93,8 @@ func createAlertRule(c *gin.Context) (uint64, error) {
 // @Success 200 {object} model.CommonResponse[any]
 // @Router /alert-rule/{id} [patch]
 func updateAlertRule(c *gin.Context) (any, error) {
+	alertRuleWriteMu.Lock()
+	defer alertRuleWriteMu.Unlock()
 	idStr := c.Param("id")
 	id, err := strconv.ParseUint(idStr, 10, 64)
 	if err != nil {
@@ -102,12 +108,14 @@ func updateAlertRule(c *gin.Context) (any, error) {
 
 	var r model.AlertRule
 	if err := singleton.DB.First(&r, id).Error; err != nil {
-		return nil, singleton.Localizer.ErrorT("alert id %d does not exist", id)
+		return nil, missingResourceError(c, singleton.Localizer.ErrorT("alert id %d does not exist", id))
 	}
 
 	if !r.HasPermission(c) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
+	// Trigger tasks deleted since they were stored stay accepted.
+	storedTriggerTasks := slices.Concat(r.FailTriggerTasks, r.RecoverTriggerTasks)
 
 	r.Name = arf.Name
 	r.Rules = arf.Rules
@@ -118,6 +126,11 @@ func updateAlertRule(c *gin.Context) (any, error) {
 	r.TriggerMode = arf.TriggerMode
 	r.Enable = &enable
 
+	// Before normalization, which drops unknown task IDs and so let them
+	// through while another user's were refused.
+	if err := checkTriggerTaskReferences(c, storedTriggerTasks, r.FailTriggerTasks, r.RecoverTriggerTasks); err != nil {
+		return 0, err
+	}
 	if err := validateRule(c, &r); err != nil {
 		return 0, err
 	}
@@ -142,6 +155,8 @@ func updateAlertRule(c *gin.Context) (any, error) {
 // @Success 200 {object} model.CommonResponse[any]
 // @Router /batch-delete/alert-rule [post]
 func batchDeleteAlertRule(c *gin.Context) (any, error) {
+	alertRuleWriteMu.Lock()
+	defer alertRuleWriteMu.Unlock()
 	var ar []uint64
 	if err := c.ShouldBindJSON(&ar); err != nil {
 		return nil, err
@@ -158,17 +173,30 @@ func batchDeleteAlertRule(c *gin.Context) (any, error) {
 		}
 	}
 
-	if err := singleton.DB.Unscoped().Delete(&model.AlertRule{}, "id in (?)", ar).Error; err != nil {
-		return nil, newGormError("%v", err)
+	// Only the caller's rows: see deletableRowIDs.
+	var deleted []uint64
+	err := singleton.DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		if deleted, err = deletableRowIDs(tx, c, &model.AlertRule{}, ar); err != nil || len(deleted) == 0 {
+			return err
+		}
+		return tx.Unscoped().Delete(&model.AlertRule{}, "id in (?)", deleted).Error
+	})
+	if err != nil {
+		return nil, batchDeleteError(err)
 	}
 
-	singleton.OnDeleteAlert(ar)
+	singleton.OnDeleteAlert(deleted)
 	return nil, nil
 }
 
 func validateRule(c *gin.Context, r *model.AlertRule) error {
 	if !r.HasPermission(c) {
 		return singleton.Localizer.ErrorT("permission denied")
+	}
+	// 规范化必须先于 trigger task 权限校验（GHSA-8fgr-wx8p-v6q7）。
+	if err := normalizeAlertRuleReferences(c, r); err != nil {
+		return err
 	}
 	if len(r.Rules) > 0 {
 		for _, rule := range r.Rules {
@@ -188,6 +216,9 @@ func validateRule(c *gin.Context, r *model.AlertRule) error {
 			}
 
 			if !rule.IsTransferDurationRule() {
+				if len(rule.CycleAdjustments) > 0 {
+					return singleton.Localizer.ErrorT("unsupported rule type")
+				}
 				if rule.Duration < 3 {
 					return singleton.Localizer.ErrorT("duration need to be at least 3")
 				}
@@ -195,6 +226,9 @@ func validateRule(c *gin.Context, r *model.AlertRule) error {
 					return singleton.Localizer.ErrorT("duration is too large")
 				}
 			} else {
+				if rule.CycleStart != nil && rule.CycleStart.Year() < 2000 {
+					return singleton.Localizer.ErrorT("cycle_start must be in year 2000 or later")
+				}
 				if !rule.HasSafeCycleUnit() {
 					return singleton.Localizer.ErrorT("invalid cycle unit")
 				}
@@ -210,11 +244,16 @@ func validateRule(c *gin.Context, r *model.AlertRule) error {
 				if rule.CycleStart.After(time.Now()) {
 					return singleton.Localizer.ErrorT("cycle_start is a future value")
 				}
+				if err := validateCycleAdjustments(c, r.GetUserID(), rule); err != nil {
+					return err
+				}
 			}
 		}
 	} else {
 		return singleton.Localizer.ErrorT("need to configure at least a single rule")
 	}
+	// 受限 PAT 的 CoverAll 必须固化为写入时可达的服务器（GHSA-53gj-x4j5-53vc）。
+	pinAlertRuleCoverAllForLimitedPAT(c, r)
 
 	if !singleton.CronShared.CheckPermission(c, slices.Values(r.FailTriggerTasks)) {
 		return singleton.Localizer.ErrorT("permission denied")
@@ -230,5 +269,33 @@ func validateRule(c *gin.Context, r *model.AlertRule) error {
 		return err
 	}
 
+	return nil
+}
+
+func validateCycleAdjustments(c *gin.Context, owner uint64, rule *model.Rule) error {
+	if len(rule.CycleAdjustments) == 0 {
+		return nil
+	}
+	start := rule.GetTransferDurationStart()
+	for id, adjustment := range rule.CycleAdjustments {
+		if adjustment.Bytes == 0 || (!adjustment.PeriodStart.IsZero() && adjustment.PeriodStart.Before(start)) {
+			delete(rule.CycleAdjustments, id)
+			continue
+		}
+		if adjustment.Bytes < -model.MaxCycleAdjustmentBytes || adjustment.Bytes > model.MaxCycleAdjustmentBytes || adjustment.PeriodStart.After(start) {
+			return singleton.Localizer.ErrorT("invalid rule thresholds")
+		}
+		server, ok := singleton.ServerShared.Get(id)
+		if !ok || server == nil || !server.HasPermission(c) ||
+			(server.GetUserID() != owner && (model.OwnerIsAdminLookup == nil || !model.OwnerIsAdminLookup(owner))) {
+			return singleton.Localizer.ErrorT("permission denied")
+		}
+		if rule.Ignore[id] != (rule.Cover == model.RuleCoverIgnoreAll) {
+			delete(rule.CycleAdjustments, id)
+			continue
+		}
+		adjustment.PeriodStart = start
+		rule.CycleAdjustments[id] = adjustment
+	}
 	return nil
 }

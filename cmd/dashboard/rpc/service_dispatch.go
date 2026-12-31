@@ -20,6 +20,11 @@ func DispatchTask(serviceSentinelDispatchBus <-chan *model.Service) {
 			log.Printf("NEZHA>> DispatchTask rejected service %d: %v", task.ID, err)
 			continue
 		}
+		if err := model.ValidateServiceTarget(task.Target); err != nil {
+			// Every covered Agent gets its own encoded copy of the probe.
+			log.Printf("NEZHA>> DispatchTask rejected service %d: %v", task.ID, err)
+			continue
+		}
 		probe := task.PB()
 		if probe == nil {
 			log.Printf("NEZHA>> DispatchTask rejected service %d: invalid probe", task.ID)
@@ -28,7 +33,7 @@ func DispatchTask(serviceSentinelDispatchBus <-chan *model.Service) {
 
 		switch task.Cover {
 		case model.ServiceCoverIgnoreAll:
-			for id, enabled := range task.SkipServers {
+			for id, enabled := range singleton.ServiceSelectedServers(task) {
 				if !enabled {
 					continue
 				}
@@ -40,7 +45,7 @@ func DispatchTask(serviceSentinelDispatchBus <-chan *model.Service) {
 				if !canSendTaskToServer(task, server) {
 					continue
 				}
-				if err := server.SendTask(probe); err != nil && !errors.Is(err, model.ErrTaskStreamOffline) {
+				if err := server.QueueTaskGuarded(probe, singleton.ServerTaskAdmission(server.ID, task.UserID)); err != nil && !quietTaskQueueError(err) {
 					log.Printf("NEZHA>> DispatchTask send error (server=%d): %v", id, err)
 				}
 			}
@@ -52,7 +57,7 @@ func DispatchTask(serviceSentinelDispatchBus <-chan *model.Service) {
 				if !canSendTaskToServer(task, server) {
 					continue
 				}
-				if err := server.SendTask(probe); err != nil && !errors.Is(err, model.ErrTaskStreamOffline) {
+				if err := server.QueueTaskGuarded(probe, singleton.ServerTaskAdmission(server.ID, task.UserID)); err != nil && !quietTaskQueueError(err) {
 					log.Printf("NEZHA>> DispatchTask send error (server=%d): %v", id, err)
 				}
 			}
@@ -67,11 +72,17 @@ func DispatchKeepalive() {
 			if s == nil {
 				continue
 			}
-			if err := s.SendTask(&proto.Task{Type: model.TaskTypeKeepalive}); err != nil && !errors.Is(err, model.ErrTaskStreamOffline) {
+			if err := s.QueueTask(&proto.Task{Type: model.TaskTypeKeepalive}); err != nil && !quietTaskQueueError(err) {
 				log.Printf("NEZHA>> Keepalive send error (server=%d): %v", s.ID, err)
 			}
 		}
 	})
+}
+
+// quietTaskQueueError reports errors the caller does not log: an offline agent
+// is expected, and a full queue is logged by the queue itself, aggregated.
+func quietTaskQueueError(err error) bool {
+	return errors.Is(err, model.ErrTaskStreamOffline) || errors.Is(err, model.ErrTaskQueueFull)
 }
 
 func canSendTaskToServer(task *model.Service, server *model.Server) bool {

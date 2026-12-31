@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"math"
 	"slices"
 	"strconv"
 
@@ -68,9 +69,16 @@ func updateProfile(c *gin.Context) (any, error) {
 		return nil, singleton.Localizer.ErrorT("incorrect password")
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(pf.NewPassword), bcrypt.DefaultCost)
-	if err != nil {
-		return nil, err
+	// Optional profile fields must not silently replace credentials with empty values.
+	if pf.NewPassword != "" {
+		if len(pf.NewPassword) < 8 || len(pf.NewPassword) > 72 {
+			return nil, singleton.Localizer.ErrorT("password must contain 8 to 72 bytes")
+		}
+		hash, err := bcrypt.GenerateFromPassword([]byte(pf.NewPassword), bcrypt.DefaultCost)
+		if err != nil {
+			return nil, err
+		}
+		user.Password = string(hash)
 	}
 
 	var bindCount int64
@@ -82,18 +90,16 @@ func updateProfile(c *gin.Context) (any, error) {
 		return nil, singleton.Localizer.ErrorT("you don't have any oauth2 bindings")
 	}
 
-	user.Username = pf.NewUsername
-	user.Password = string(hash)
+	if pf.NewUsername != "" {
+		user.Username = pf.NewUsername
+	}
 	user.RejectPassword = pf.RejectPassword
-	user.TokenVersion += 1
-	if err := singleton.DB.Save(&user).Error; err != nil {
+	previousVersion := user.TokenVersion
+	user.TokenVersion++
+	if err := singleton.UpdateUserProfile(&user, previousVersion); err != nil {
 		return nil, newGormError("%v", err)
 	}
-
-	singleton.OnUserUpdate(&user)
-	if err := singleton.RevokeJWTSessionsByUser(user.ID); err != nil {
-		return nil, newGormError("%v", err)
-	}
+	streamConnections.revokeUsers([]uint64{user.ID}, previousVersion)
 	return nil, nil
 }
 
@@ -176,12 +182,20 @@ func batchDeleteUser(c *gin.Context) (any, error) {
 		return nil, err
 	}
 	auth := c.MustGet(model.CtxKeyAuthorizedUser).(*model.User)
+	// User zero owns legacy system resources and is not a deletable account.
+	if slices.Contains(ids, uint64(0)) {
+		return nil, singleton.Localizer.ErrorT("cannot delete reserved user")
+	}
 	if slices.Contains(ids, auth.ID) {
 		return nil, singleton.Localizer.ErrorT("can't delete yourself")
 	}
 
-	err := singleton.OnUserDelete(ids, newGormError)
-	return nil, err
+	deleted, err := singleton.DeleteUsers(ids, newGormError)
+	if err != nil {
+		return nil, err
+	}
+	streamConnections.revokeUsers(deleted, math.MaxUint64)
+	return nil, nil
 }
 
 // List online users
@@ -251,8 +265,11 @@ func batchBlockOnlineUser(c *gin.Context) (any, error) {
 		return nil, err
 	}
 
-	if err := singleton.BlockByIPs(utils.Unique(list)); err != nil {
-		return nil, newGormError("%v", err)
+	for _, ip := range utils.Unique(list) {
+		if err := singleton.BlockByIPs([]string{ip}); err != nil {
+			return nil, newGormError("%v", err)
+		}
+		streamConnections.closeBlockedIP(ip)
 	}
 
 	return nil, nil

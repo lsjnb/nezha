@@ -3,14 +3,21 @@ name: Sync Release to AtomGit
 on:
   workflow_dispatch:
 
+# 仓库的默认 workflow 权限是可写；同步只需要读代码，显式收紧。
+permissions:
+  contents: read
+
 jobs:
   sync-release-to-atomgit:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    # 组织 Secret 迁到 release 环境，环境只允许默认分支和 v* tag 使用：
+    # 有写权限的协作者推其他分支、改工作流也读不到这些凭据。
+    environment: release
     env:
       ATOMGIT_PAT: ${{ secrets.ATOMGIT_PAT }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Sync to AtomGit
         run: |
           pip3 install PyGitHub

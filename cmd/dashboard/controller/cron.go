@@ -3,9 +3,12 @@ package controller
 import (
 	"slices"
 	"strconv"
+	"sync"
+	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jinzhu/copier"
+	"gorm.io/gorm"
 
 	"github.com/lsjnb/nezha/model"
 	"github.com/lsjnb/nezha/service/singleton"
@@ -31,6 +34,9 @@ func listCron(c *gin.Context) ([]*model.Cron, error) {
 	return cr, nil
 }
 
+// cronWriteMu serializes cron writes with server deletion cleanup.
+var cronWriteMu sync.Mutex
+
 // Create new schedule task
 // @Summary Create new schedule task
 // @Security BearerAuth
@@ -43,10 +49,20 @@ func listCron(c *gin.Context) ([]*model.Cron, error) {
 // @Success 200 {object} model.CommonResponse[uint64]
 // @Router /cron [post]
 func createCron(c *gin.Context) (uint64, error) {
+	cronWriteMu.Lock()
+	defer cronWriteMu.Unlock()
+	// Scheduled commands execute autonomously; write scope cannot imply execution.
+	if tok := APITokenFromContext(c); tok != nil && !tok.HasScope(model.ScopeCronExec) {
+		return 0, singleton.Localizer.ErrorT("permission denied")
+	}
+
 	var cf model.CronForm
 	var cr model.Cron
 
 	if err := c.ShouldBindJSON(&cf); err != nil {
+		return 0, err
+	}
+	if err := model.ValidateCronCommand(cf.Command); err != nil {
 		return 0, err
 	}
 
@@ -54,6 +70,9 @@ func createCron(c *gin.Context) (uint64, error) {
 		return 0, singleton.Localizer.ErrorT("permission denied")
 	}
 
+	if err := normalizeCronServers(c, &cf, nil); err != nil {
+		return 0, err
+	}
 	if err := checkCronServerListPermission(c, cf.Cover, cf.Servers, getUid(c)); err != nil {
 		return 0, err
 	}
@@ -61,6 +80,8 @@ func createCron(c *gin.Context) (uint64, error) {
 	if err := rejectImplicitCoverForLimitedPAT(c, cf.Cover, cf.Servers); err != nil {
 		return 0, err
 	}
+	// 受限 PAT 的 CoverAll 必须固化为写入时可达的服务器（GHSA-53gj-x4j5-53vc）。
+	cf.Cover, cf.Servers = pinCronCoverAllForLimitedPAT(c, cf.Cover, cf.Servers, getUid(c))
 
 	if err := assertOwnsNotificationGroup(c, cf.NotificationGroupID); err != nil {
 		return 0, err
@@ -81,17 +102,31 @@ func createCron(c *gin.Context) (uint64, error) {
 	}
 
 	var err error
+	var committed atomic.Bool
 	if cf.TaskType == model.CronTypeCronTask {
-		if cr.CronJobID, err = singleton.CronShared.AddFunc(cr.Scheduler, singleton.CronTrigger(&cr)); err != nil {
+		registry := singleton.CronShared
+		if cr.CronJobID, err = registry.AddFunc(cr.Scheduler, func() {
+			// Scheduler callbacks must not observe an uncommitted row or its mutable ID.
+			if committed.Load() {
+				registry.RunScheduled(&cr)
+			}
+		}); err != nil {
 			return 0, err
 		}
 	}
 
-	if err = singleton.DB.Create(&cr).Error; err != nil {
+	if err = singleton.WithResourceOwner(cr.UserID, func() error {
+		return singleton.DB.Create(&cr).Error
+	}); err != nil {
+		// Registration is provisional until persistence succeeds.
+		if cr.CronJobID != 0 {
+			singleton.CronShared.Remove(cr.CronJobID)
+		}
 		return 0, newGormError("%v", err)
 	}
 
 	singleton.CronShared.Update(&cr)
+	committed.Store(true)
 	return cr.ID, nil
 }
 
@@ -108,6 +143,13 @@ func createCron(c *gin.Context) (uint64, error) {
 // @Success 200 {object} model.CommonResponse[any]
 // @Router /cron/{id} [patch]
 func updateCron(c *gin.Context) (any, error) {
+	cronWriteMu.Lock()
+	defer cronWriteMu.Unlock()
+	// Scheduled commands execute autonomously; write scope cannot imply execution.
+	if tok := APITokenFromContext(c); tok != nil && !tok.HasScope(model.ScopeCronExec) {
+		return nil, singleton.Localizer.ErrorT("permission denied")
+	}
+
 	idStr := c.Param("id")
 	id, err := strconv.ParseUint(idStr, 10, 64)
 	if err != nil {
@@ -118,6 +160,9 @@ func updateCron(c *gin.Context) (any, error) {
 	if err := c.ShouldBindJSON(&cf); err != nil {
 		return 0, err
 	}
+	if err := model.ValidateCronCommand(cf.Command); err != nil {
+		return nil, err
+	}
 
 	if !isValidCronCover(cf.Cover) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
@@ -125,13 +170,16 @@ func updateCron(c *gin.Context) (any, error) {
 
 	var cr model.Cron
 	if err := singleton.DB.First(&cr, id).Error; err != nil {
-		return nil, singleton.Localizer.ErrorT("task id %d does not exist", id)
+		return nil, missingResourceError(c, singleton.Localizer.ErrorT("task id %d does not exist", id))
 	}
 
 	if !cr.HasPermission(c) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
 
+	if err := normalizeCronServers(c, &cf, cr.Servers); err != nil {
+		return nil, err
+	}
 	if err := checkCronServerListPermission(c, cf.Cover, cf.Servers, cr.GetUserID()); err != nil {
 		return nil, err
 	}
@@ -139,6 +187,8 @@ func updateCron(c *gin.Context) (any, error) {
 	if err := rejectImplicitCoverForLimitedPATWithOwner(c, cf.Cover, cf.Servers, cr.GetUserID()); err != nil {
 		return nil, err
 	}
+	// 受限 PAT 的 CoverAll 必须固化为写入时可达的服务器（GHSA-53gj-x4j5-53vc）。
+	cf.Cover, cf.Servers = pinCronCoverAllForLimitedPAT(c, cf.Cover, cf.Servers, cr.GetUserID())
 
 	if err := assertOwnsNotificationGroup(c, cf.NotificationGroupID); err != nil {
 		return nil, err
@@ -157,18 +207,30 @@ func updateCron(c *gin.Context) (any, error) {
 		return nil, singleton.Localizer.ErrorT("scheduled tasks cannot be triggered by alarms")
 	}
 
+	var committed atomic.Bool
+	cr.CronJobID = 0 // Only remove the newly registered job on failure, never the prior live job.
 	// 对于计划任务类型，需要更新CronJob
 	if cf.TaskType == model.CronTypeCronTask {
-		if cr.CronJobID, err = singleton.CronShared.AddFunc(cr.Scheduler, singleton.CronTrigger(&cr)); err != nil {
+		registry := singleton.CronShared
+		if cr.CronJobID, err = registry.AddFunc(cr.Scheduler, func() {
+			// Scheduler callbacks must not observe an uncommitted row or its mutable ID.
+			if committed.Load() {
+				registry.RunScheduled(&cr)
+			}
+		}); err != nil {
 			return nil, err
 		}
 	}
 
 	if err = singleton.DB.Save(&cr).Error; err != nil {
+		if cr.CronJobID != 0 {
+			singleton.CronShared.Remove(cr.CronJobID)
+		}
 		return nil, newGormError("%v", err)
 	}
 
 	singleton.CronShared.Update(&cr)
+	committed.Store(true)
 	return nil, nil
 }
 
@@ -192,7 +254,7 @@ func manualTriggerCron(c *gin.Context) (any, error) {
 
 	cr, ok := singleton.CronShared.Get(id)
 	if !ok {
-		return nil, singleton.Localizer.ErrorT("task id %d does not exist", id)
+		return nil, missingResourceError(c, singleton.Localizer.ErrorT("task id %d does not exist", id))
 	}
 
 	if !cr.HasPermission(c) {
@@ -223,6 +285,8 @@ func manualTriggerCron(c *gin.Context) (any, error) {
 // @Success 200 {object} model.CommonResponse[any]
 // @Router /batch-delete/cron [post]
 func batchDeleteCron(c *gin.Context) (any, error) {
+	cronWriteMu.Lock()
+	defer cronWriteMu.Unlock()
 	var cr []uint64
 	if err := c.ShouldBindJSON(&cr); err != nil {
 		return nil, err
@@ -245,10 +309,19 @@ func batchDeleteCron(c *gin.Context) (any, error) {
 		}
 	}
 
-	if err := singleton.DB.Unscoped().Delete(&model.Cron{}, "id in (?)", cr).Error; err != nil {
-		return nil, newGormError("%v", err)
+	// Only the caller's rows: see deletableRowIDs.
+	var deleted []uint64
+	err := singleton.DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		if deleted, err = deletableRowIDs(tx, c, &model.Cron{}, cr); err != nil || len(deleted) == 0 {
+			return err
+		}
+		return tx.Unscoped().Delete(&model.Cron{}, "id in (?)", deleted).Error
+	})
+	if err != nil {
+		return nil, batchDeleteError(err)
 	}
 
-	singleton.CronShared.Delete(cr)
+	singleton.CronShared.Delete(deleted)
 	return nil, nil
 }

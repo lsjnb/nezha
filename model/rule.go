@@ -17,11 +17,8 @@ const (
 	RuleCoverIgnoreAll
 )
 
-// MaxAlertRuleDuration is the largest duration that can be converted to int
-// on every architecture supported by Go. Alert rules are persisted as uint64,
-// but their sampling windows use int indexes; keeping the public bound at
-// MaxInt32 prevents a crafted value from wrapping during that conversion.
-const MaxAlertRuleDuration uint64 = 1<<31 - 1
+// MaxAlertRuleDuration bounds the retained per-rule history, including persisted rows.
+const MaxAlertRuleDuration uint64 = 86400
 
 // MaxAlertRuleCycleInterval also leaves room for the largest integer
 // multiplication performed by the calendar helpers (weeks become 7*interval)
@@ -32,7 +29,18 @@ type NResult struct {
 	N uint64
 }
 
+// CycleAdjustment is a signed, per-server correction in bytes. The dashboard
+// stamps the billing period when the operator submits a new adjustment.
+type CycleAdjustment struct {
+	Bytes       int64     `json:"bytes"`
+	PeriodStart time.Time `json:"period_start,omitzero"`
+}
+
+// Keep the byte count exactly representable in both the API client and evaluator.
+const MaxCycleAdjustmentBytes = 1<<53 - 1
+
 type Rule struct {
+	CycleAdjustments map[uint64]CycleAdjustment `json:"cycle_adjustments,omitempty" validate:"optional"`
 	// 指标类型，cpu、gpu/gpu_max、memory、swap、disk、net_in_speed、net_out_speed
 	// net_all_speed、transfer_in、transfer_out、transfer_all、offline
 	// transfer_in_cycle、transfer_out_cycle、transfer_all_cycle
@@ -162,7 +170,7 @@ func (u *Rule) EvaluateRuntime(cycleTransferStats *CycleTransferStats, server *S
 
 	var src float64
 	if u.IsOfflineRule() {
-		return !runtime.LastActive.IsZero() && time.Since(runtime.LastActive) <= 6*time.Second, true
+		return runtime.Reporting && !runtime.LastActive.IsZero() && time.Since(runtime.LastActive) <= 6*time.Second, true
 	}
 	if runtime.State == nil {
 		return true, false
@@ -281,6 +289,9 @@ func (u *Rule) EvaluateRuntime(cycleTransferStats *CycleTransferStats, server *S
 
 	// 循环区间流量检测 · 更新下次需要检测时间
 	if u.IsTransferDurationRule() {
+		if adjustment, ok := u.CycleAdjustments[server.ID]; ok && adjustment.PeriodStart.Equal(cycleStart) {
+			src = max(0, src+float64(adjustment.Bytes))
+		}
 		seconds := float64(180)
 		if u.Max > 0 {
 			seconds = max(1800*((u.Max-src)/u.Max), 180)
@@ -306,7 +317,11 @@ func (u *Rule) EvaluateRuntime(cycleTransferStats *CycleTransferStats, server *S
 		if cycleTransferStats.ServerName[server.ID] != server.Name {
 			cycleTransferStats.ServerName[server.ID] = server.Name
 		}
-		cycleTransferStats.Transfer[server.ID] = uint64(src)
+		if src >= math.MaxUint64 {
+			cycleTransferStats.Transfer[server.ID] = math.MaxUint64
+		} else {
+			cycleTransferStats.Transfer[server.ID] = uint64(src)
+		}
 		cycleTransferStats.NextUpdate[server.ID] = u.NextTransferAt[server.ID]
 		// 自动更新周期流量展示起止时间
 		cycleTransferStats.From = cycleStart
@@ -346,26 +361,62 @@ func (u *Rule) transferDurationBounds(now time.Time) (time.Time, time.Time) {
 	start := *u.CycleStart
 	var end time.Time
 	switch strings.ToLower(u.CycleUnit) {
-	case "year":
-		end = start.AddDate(int(u.CycleInterval), 0, 0)
-		for !now.Before(end) {
-			start, end = end, end.AddDate(int(u.CycleInterval), 0, 0)
-		}
 	case "month":
-		end = start.AddDate(0, int(u.CycleInterval), 0)
-		for !now.Before(end) {
-			start, end = end, end.AddDate(0, int(u.CycleInterval), 0)
+		// Calculate each boundary from the original billing day. A short
+		// month clamps only that boundary, never the rest of the schedule.
+		interval := int64(u.CycleInterval)
+		localNow := now.In(start.Location())
+		elapsed := 12*int64(localNow.Year()-start.Year()) + int64(localNow.Month()-start.Month())
+		boundary := func(cycle int64) time.Time {
+			if cycle == 0 {
+				return start
+			}
+			// Day zero of the next month is the last day of this month.
+			last := time.Date(start.Year(), start.Month()+time.Month(cycle*interval)+1, 0, 0, 0, 0, 0, time.UTC)
+			return time.Date(last.Year(), last.Month(), min(start.Day(), last.Day()), start.Hour(), start.Minute(), start.Second(), start.Nanosecond(), start.Location())
 		}
-	case "week":
-		end = start.AddDate(0, 0, 7*int(u.CycleInterval))
-		for !now.Before(end) {
-			start, end = end, end.AddDate(0, 0, 7*int(u.CycleInterval))
+		cycle := max(int64(0), elapsed/interval)
+		if cycle > 0 && boundary(cycle).After(now) {
+			cycle--
 		}
-	case "day":
-		end = start.AddDate(0, 0, int(u.CycleInterval))
-		for !now.Before(end) {
-			start, end = end, end.AddDate(0, 0, int(u.CycleInterval))
+		return boundary(cycle), boundary(cycle + 1)
+	case "year":
+		interval := int64(u.CycleInterval)
+		// Retain sequential AddDate normalization for annual leap days.
+		for phase := 0; start.Month() == time.February && start.Day() == 29 && phase < 400; phase++ {
+			end = start.AddDate(int(interval), 0, 0)
+			if now.Before(end) {
+				return start, end
+			}
+			start = end
 		}
+		elapsed := int64(now.In(start.Location()).Year() - start.Year())
+		cycles := max(int64(0), elapsed/interval)
+		candidate := start.AddDate(int(cycles*interval), 0, 0)
+		if cycles > 0 && candidate.After(now) {
+			candidate = start.AddDate(int((cycles-1)*interval), 0, 0)
+		}
+		start = candidate
+		end = start.AddDate(int(interval), 0, 0)
+	case "week", "day":
+		interval := int64(u.CycleInterval)
+		if strings.EqualFold(u.CycleUnit, "week") {
+			interval *= 7
+		}
+		localNow := now.In(start.Location())
+		civilDay := func(at time.Time) int64 {
+			year, month, day := at.Date()
+			return time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Unix() / 86400
+		}
+		cycles := max(int64(0), (civilDay(localNow)-civilDay(start))/interval)
+		candidate := start.AddDate(0, 0, int(cycles*interval))
+		// Never move a configured cycle start backwards for an earlier observation.
+		if cycles > 0 && candidate.After(now) {
+			cycles--
+			candidate = start.AddDate(0, 0, int(cycles*interval))
+		}
+		start = candidate
+		end = start.AddDate(0, 0, int(interval))
 	default: // empty is the legacy spelling for hour
 		interval := 3600 * int64(u.CycleInterval)
 		start = time.Unix(u.CycleStart.Unix()+(now.Unix()-u.CycleStart.Unix())/interval*interval, 0)

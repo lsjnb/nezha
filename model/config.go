@@ -1,12 +1,16 @@
 package model
 
 import (
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/go-viper/mapstructure/v2"
 	kmaps "github.com/knadh/koanf/maps"
@@ -50,7 +54,7 @@ type ConfigDashboard struct {
 	// migration path, not in the gRPC task authorization model.
 	AgentTLS bool `koanf:"tls" json:"tls,omitempty"`
 
-	// DashboardHost 是 dashboard 对外访问的主机名，专用于 OAuth2 回调地址。
+	// DashboardHost 是 dashboard 对外访问的主机名，用于 OAuth2 回调、MCP 文件地址及 NAT 域名保护。
 	// 它与 InstallHost（agent 连接用主机名）解耦：两者可以是不同域名。
 	// 为空时，OAuth2 回调放行请求 Host（信任请求头），不做强制重写。
 	DashboardHost string `koanf:"dashboard_host" json:"dashboard_host,omitempty"`
@@ -79,6 +83,10 @@ type ConfigDashboard struct {
 	IgnoredIPNotification       string `koanf:"ignored_ip_notification" json:"ignored_ip_notification,omitempty"` // 特定服务器IP（多个服务器用逗号分隔）
 
 	DNSServers string `koanf:"dns_servers" json:"dns_servers,omitempty"`
+
+	// OnlineStatsDays 设备在线时间段统计的保留与查询窗口（天）。
+	// 取值范围 [MinOnlineStatsDays, MaxOnlineStatsDays]，默认 DefaultOnlineStatsDays。
+	OnlineStatsDays int `koanf:"online_stats_days" json:"online_stats_days,omitempty"`
 }
 
 type Config struct {
@@ -86,6 +94,12 @@ type Config struct {
 	ConfigDashboard
 
 	AvgPingCount int `koanf:"avg_ping_count" json:"avg_ping_count,omitempty"`
+
+	// AgentUpdateRepositories lists additional GitHub owner/repo pairs allowed
+	// for dashboard delivery. Only the official sources are enabled by default.
+	AgentUpdateRepositories []string `koanf:"agent_update_repositories" json:"agent_update_repositories,omitempty"`
+
+	NATMemberDomains []string `koanf:"nat_member_domains" json:"nat_member_domains,omitempty"`
 
 	Debug          bool   `koanf:"debug" json:"debug,omitempty"`           // debug模式开关
 	Location       string `koanf:"location" json:"location,omitempty"`     // 时区，默认为 Asia/Shanghai
@@ -97,6 +111,10 @@ type Config struct {
 	JWTSecretKeyLastRotatedVersion string `koanf:"jwt_secret_key_last_rotated_version" json:"jwt_secret_key_last_rotated_version,omitempty"`
 	ListenPort                     uint16 `koanf:"listen_port" json:"listen_port,omitempty"`
 	ListenHost                     string `koanf:"listen_host" json:"listen_host,omitempty"`
+	// ServiceHistoryRetentionDays configures daily automatic deletion of old
+	// SQLite service_histories rows. 0 disables it (the default); enabled
+	// values are in [AutoHistoryRetentionMinDays, HistoryCleanupMaxRetentionDays].
+	ServiceHistoryRetentionDays int `koanf:"service_history_retention_days" json:"service_history_retention_days,omitempty"`
 
 	jwtSecretFromEnv  bool `koanf:"-" json:"-" yaml:"-"`
 	jwtSecretFromYAML bool `koanf:"-" json:"-" yaml:"-"`
@@ -110,6 +128,18 @@ type Config struct {
 	// and setting updates. Keep atomic fields outside ConfigDashboard.
 	jwtIPChangeAllowed atomic.Bool `koanf:"-" json:"-" yaml:"-"`
 
+	// serviceHistoryRetentionDays mirrors the persisted
+	// ServiceHistoryRetentionDays for concurrent reads from GET
+	// /database/usage and the automatic cleanup. Only
+	// SaveAutoHistoryRetentionDays changes it, after writing the file, so
+	// neither the cleanup nor another save ever sees a value whose save has
+	// not succeeded. Keep atomic fields and mutexes outside ConfigDashboard.
+	serviceHistoryRetentionDays atomic.Int64 `koanf:"-" json:"-" yaml:"-"`
+	// saveMu is the config write lock: every path that changes settings and
+	// persists them holds it, so no save marshals fields another request is
+	// still writing (WithWriteLock, save, SaveAutoHistoryRetentionDays).
+	saveMu sync.RWMutex `koanf:"-" json:"-" yaml:"-"`
+
 	// oauth2 配置
 	Oauth2 map[string]*Oauth2Config `koanf:"oauth2" json:"oauth2,omitempty"`
 
@@ -122,8 +152,19 @@ type Config struct {
 	// 内存配置
 	Memory MemoryConf `koanf:"memory" json:"memory"`
 
+	// Agent task queue capacities, see AgentTaskQueueConf.
+	AgentTaskQueue AgentTaskQueueConf `koanf:"agent_task_queue" json:"agent_task_queue"`
+
 	k        *koanf.Koanf `json:"-"`
 	filePath string       `json:"-"`
+
+	// envKeys holds the top-level settings supplied by NZ_* variables, in the
+	// underscore-free spelling of the environment. save() consults it.
+	envKeys map[string]any `json:"-"`
+}
+
+func (c *Config) HasFilePath() bool {
+	return c != nil && c.filePath != ""
 }
 
 type HTTPSConf struct {
@@ -160,16 +201,24 @@ func (c *Config) Read(path string, frontendTemplates []FrontendTemplate) error {
 	if err != nil {
 		return err
 	}
+	c.envKeys = c.k.Raw()
 
 	if _, err := os.Stat(path); err == nil {
+		c.restrictFileMode()
 		err = c.k.Load(file.Provider(path), new(utils.KubeYAML), koanf.WithMergeFunc(mergeDedup))
 		if err != nil {
 			return err
 		}
 	}
 
+	if err := validateAgentTaskQueueRaw(c.k.Raw()); err != nil {
+		return err
+	}
 	err = c.k.UnmarshalWithConf("", c, koanfConf(c))
 	if err != nil {
+		return err
+	}
+	if err := c.AgentTaskQueue.Validate(); err != nil {
 		return err
 	}
 
@@ -232,7 +281,24 @@ func (c *Config) Read(path string, frontendTemplates []FrontendTemplate) error {
 		c.JWTTimeout = 1
 	}
 
+	if c.OnlineStatsDays == 0 {
+		c.OnlineStatsDays = DefaultOnlineStatsDays
+	} else if c.OnlineStatsDays < MinOnlineStatsDays || c.OnlineStatsDays > MaxOnlineStatsDays {
+		log.Printf("NEZHA>> online_stats_days %d out of range [%d, %d], reset to %d", c.OnlineStatsDays, MinOnlineStatsDays, MaxOnlineStatsDays, DefaultOnlineStatsDays)
+		c.OnlineStatsDays = DefaultOnlineStatsDays
+	}
+
+	if c.ServiceHistoryRetentionDays != 0 && !ValidAutoHistoryRetentionDays(c.ServiceHistoryRetentionDays) {
+		log.Printf("NEZHA>> service_history_retention_days %d out of range (0 or %d-%d), disabling automatic service history cleanup",
+			c.ServiceHistoryRetentionDays, AutoHistoryRetentionMinDays, HistoryCleanupMaxRetentionDays)
+		c.ServiceHistoryRetentionDays = 0
+	}
+
+	// Mirrors must be loaded before the first-start Save below, which
+	// persists them; otherwise it would overwrite loaded settings.
 	c.jwtIPChangeAllowed.Store(c.AllowJWTIPChange)
+	c.mcpEnabled.Store(c.EnableMCP)
+	c.serviceHistoryRetentionDays.Store(int64(c.ServiceHistoryRetentionDays))
 
 	if c.AgentSecretKey == "" {
 		c.AgentSecretKey, err = utils.GenerateRandomString(32)
@@ -243,8 +309,6 @@ func (c *Config) Read(path string, frontendTemplates []FrontendTemplate) error {
 			return err
 		}
 	}
-
-	c.mcpEnabled.Store(c.EnableMCP)
 
 	return nil
 }
@@ -272,9 +336,66 @@ func (c *Config) SetJWTIPChangeAllowed(v bool) {
 	c.jwtIPChangeAllowed.Store(v)
 }
 
+// AutoHistoryRetentionDays reports the automatic SQLite service history
+// retention in days (0 means disabled): the value loaded from the config file
+// or last saved by SaveAutoHistoryRetentionDays.
+func (c *Config) AutoHistoryRetentionDays() int {
+	return int(c.serviceHistoryRetentionDays.Load())
+}
+
+// SetAutoHistoryRetentionDays sets the retention in memory only; the next
+// save persists it. Production code changes it with
+// SaveAutoHistoryRetentionDays instead.
+func (c *Config) SetAutoHistoryRetentionDays(days int) {
+	c.serviceHistoryRetentionDays.Store(int64(days))
+}
+
+// SaveAutoHistoryRetentionDays writes the config file with days as the
+// automatic service history retention and makes it the current value only
+// once the file is written. On failure nothing changes: the current value,
+// and what any other save writes, stay the previous retention.
+func (c *Config) SaveAutoHistoryRetentionDays(days int) error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+	if err := c.saveLocked(days); err != nil {
+		c.ServiceHistoryRetentionDays = c.AutoHistoryRetentionDays()
+		return err
+	}
+	c.serviceHistoryRetentionDays.Store(int64(days))
+	return nil
+}
+
 // Save 保存配置文件
 func (c *Config) Save() error {
 	return c.save()
+}
+
+// PlainIPInNotification reads the IP visibility setting under the same lock
+// as a dashboard settings update.
+func (c *Config) PlainIPInNotification() bool {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+	return c.EnablePlainIPInNotification
+}
+
+// WithReadLock observes one committed settings snapshot. Take this lock
+// before the more specific settings locks, just like WithWriteLock.
+func (c *Config) WithReadLock(read func()) {
+	c.saveMu.RLock()
+	defer c.saveMu.RUnlock()
+	read()
+}
+
+// WithWriteLock runs mutate while holding the config write lock, for a
+// handler that assigns several settings and then persists them: a save from
+// another request (PUT /database/history-retention, the MCP kill switch)
+// would otherwise marshal the half-applied fields. mutate must persist with
+// the save it is given — Save would deadlock on the same lock. The write lock
+// is taken before any other settings lock (singleton.ConfigClass).
+func (c *Config) WithWriteLock(mutate func(save func() error) error) error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+	return mutate(func() error { return c.saveLocked(c.AutoHistoryRetentionDays()) })
 }
 
 func (c *Config) RotateJWTSecretKeyIfNeeded(currentVersion string) (bool, error) {
@@ -335,18 +456,85 @@ func (c *Config) patchYAMLField(key string, value any) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(c.filePath, out, 0600)
+	c.restrictFileMode()
+	return writeFileAtomic(c.filePath, out)
+}
+
+// restrictFileMode drops group/other access from an existing config file.
+// The 0600 given to os.WriteFile only applies when it creates the file, so a
+// config.yaml that was there before (seeded by an installer, bind-mounted,
+// written by an older version) would otherwise keep its mode while holding
+// jwt_secret_key and agent_secret_key. Failure is not fatal: the file may be
+// on a read-only mount or owned by another user.
+func (c *Config) restrictFileMode() {
+	if err := utils.RestrictFileToOwner(c.filePath); err != nil && !os.IsNotExist(err) {
+		log.Printf("NEZHA>> config file %s may be readable by other users: %v", c.filePath, err)
+	}
 }
 
 func (c *Config) save() error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+	return c.saveLocked(c.AutoHistoryRetentionDays())
+}
+
+// saveLocked writes the config file with retentionDays as
+// service_history_retention_days. The caller holds saveMu.
+func (c *Config) saveLocked(retentionDays int) error {
 	c.EnableMCP = c.mcpEnabled.Load()
 	c.AllowJWTIPChange = c.jwtIPChangeAllowed.Load()
+	c.ServiceHistoryRetentionDays = retentionDays
 	data, err := yaml.Marshal(c)
 	if err != nil {
 		return err
 	}
-
+	var persisted map[string]any
+	if err := yaml.Unmarshal(data, &persisted); err != nil {
+		return err
+	}
+	// omitempty drops a setting that was switched off or cleared, but on the
+	// next start config.yaml overrides an NZ_* variable only for the keys it
+	// contains. Write such a setting explicitly, or the environment would
+	// silently undo a saved revocation (MCP kill switch, member NAT domains, ...).
+	for key, empty := range omitemptySettings(reflect.TypeFor[Config](), map[string]any{}) {
+		if _, saved := persisted[key]; saved {
+			continue
+		}
+		if _, fromEnv := c.envKeys[strings.ReplaceAll(key, "_", "")]; fromEnv {
+			persisted[key] = empty
+		}
+	}
+	// Public JSON must omit the signing key, but file-backed keys must survive Save.
+	if !c.jwtSecretFromEnv && c.JWTSecretKey != "" {
+		persisted["jwt_secret_key"] = c.JWTSecretKey
+	}
+	data, err = yaml.Marshal(persisted)
+	if err != nil {
+		return err
+	}
 	return c.write(data)
+}
+
+// omitemptySettings collects the empty value of every top-level setting that
+// marshalling leaves out of config.yaml while it is empty, by its file key.
+func omitemptySettings(t reflect.Type, settings map[string]any) map[string]any {
+	for i := range t.NumField() {
+		field := t.Field(i)
+		if field.Anonymous {
+			omitemptySettings(field.Type, settings)
+			continue
+		}
+		name, options, _ := strings.Cut(field.Tag.Get("json"), ",")
+		if name == "" || name == "-" || !strings.Contains(options, "omitempty") {
+			continue
+		}
+		empty := reflect.Zero(field.Type)
+		if field.Type.Kind() == reflect.Slice {
+			empty = reflect.MakeSlice(field.Type, 0, 0) // "[]" rather than "null"
+		}
+		settings[name] = empty.Interface()
+	}
+	return settings
 }
 
 func (c *Config) write(data []byte) error {
@@ -355,7 +543,43 @@ func (c *Config) write(data []byte) error {
 		return err
 	}
 
-	return os.WriteFile(c.filePath, data, 0600)
+	c.restrictFileMode()
+	return writeFileAtomic(c.filePath, data)
+}
+
+// writeFileAtomic replaces path through a temporary file in the same directory.
+// os.WriteFile truncates before it writes: a write that fails half-way (full
+// disk, crash) would leave a cut config.yaml, and the next start would silently
+// fill every lost key (listen_host, force_auth, https, ...) with its default.
+func writeFileAtomic(path string, data []byte) error {
+	// Replace the file a symlink points to, not the symlink itself.
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*") // created 0600
+	if err != nil {
+		return err
+	}
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		if err = os.Rename(tmp.Name(), path); err == nil {
+			return nil
+		}
+		// A bind-mounted single file is a mount point and cannot be renamed over;
+		// it can only be rewritten in place.
+		if errors.Is(err, syscall.EBUSY) {
+			err = os.WriteFile(path, data, 0600)
+		}
+	}
+	_ = os.Remove(tmp.Name())
+	return err
 }
 
 func compareVersion(left, right string) int {

@@ -1,10 +1,14 @@
 package controller
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
+	"log"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -27,13 +31,9 @@ import (
 // @Router /service [get]
 func showService(c *gin.Context) (*model.ServiceResponse, error) {
 	res, err, _ := requestGroup.Do(serviceResponseCacheKey(c), func() (any, error) {
-		singleton.AlertsLock.RLock()
-		defer singleton.AlertsLock.RUnlock()
 		stats := filterServiceStatsForViewer(c, singleton.ServiceSentinelShared.CopyStats())
-		var cycleTransferStats map[uint64]model.CycleTransferStats
-		copier.Copy(&cycleTransferStats, singleton.AlertsCycleTransferStatsStore)
 		return []any{
-			stats, filterCycleTransferStatsForViewer(c, cycleTransferStats),
+			stats, filterCycleTransferStatsForViewer(c, singleton.CopyCycleTransferStats()),
 		}, nil
 	})
 	if err != nil {
@@ -205,65 +205,155 @@ func getServiceHistory(c *gin.Context) (*model.ServiceHistoryResponse, error) {
 	return response, nil
 }
 
+// SQLite stores IEEE 754 NaN as NULL and ±Inf as ±9e999; map them to 0.0 to
+// match model.FiniteStateValue and ServiceHistory.AfterFind.
+const (
+	queryServiceHistoryBucketsSQL = `
+SELECT server_id,
+       (CAST(strftime('%s', created_at) AS INTEGER) / ?) * ? AS bucket,
+       COALESCE(SUM(CASE WHEN avg_delay IS NULL OR avg_delay >= 9e999 OR avg_delay <= -9e999 THEN 0.0 ELSE avg_delay END), 0.0) AS delay_sum,
+       COUNT(*) AS row_count,
+       COALESCE(SUM(up), 0) AS up_sum,
+       COALESCE(SUM(down), 0) AS down_sum
+FROM service_histories
+WHERE service_id = ? AND server_id != 0 AND created_at >= ?
+GROUP BY server_id, bucket
+ORDER BY server_id, bucket`
+
+	queryServerServicesBucketsSQL = `
+SELECT service_id,
+       (CAST(strftime('%s', created_at) AS INTEGER) / ?) * ? AS bucket,
+       COALESCE(SUM(CASE WHEN avg_delay IS NULL OR avg_delay >= 9e999 OR avg_delay <= -9e999 THEN 0.0 ELSE avg_delay END), 0.0) AS delay_sum,
+       COUNT(*) AS row_count
+FROM service_histories
+WHERE server_id = ? AND created_at >= ?
+GROUP BY service_id, bucket
+ORDER BY service_id, bucket`
+)
+
+type serviceHistoryBucketRow struct {
+	ServerID uint64
+	Bucket   sql.NullInt64
+	DelaySum float64
+	RowCount int64
+	UpSum    uint64
+	DownSum  uint64
+}
+
+type serverServiceBucketRow struct {
+	ServiceID uint64
+	Bucket    sql.NullInt64
+	DelaySum  float64
+	RowCount  int64
+}
+
+func downsampleIntervalSeconds(period tsdb.QueryPeriod) int64 {
+	secs := int64(period.DownsampleInterval() / time.Second)
+	if secs <= 0 {
+		return int64(tsdb.Period1Day.DownsampleInterval() / time.Second)
+	}
+	return secs
+}
+
 func queryServiceHistoryFromDB(c *gin.Context, serviceID uint64, period tsdb.QueryPeriod, response *model.ServiceHistoryResponse) (*model.ServiceHistoryResponse, error) {
 	since := time.Now().Add(-period.Duration())
+	intervalSecs := downsampleIntervalSeconds(period)
 
-	var histories []model.ServiceHistory
-	if err := singleton.DB.Where("service_id = ? AND server_id != 0 AND created_at >= ?", serviceID, since).
-		Order("server_id, created_at").Find(&histories).Error; err != nil {
-		return nil, err
+	// The request context ends the query when the client goes away: the
+	// route is public, and a 30-day aggregate is not cheap. Database errors
+	// are logged and answered as the generic database error.
+	rows, err := singleton.DB.WithContext(c.Request.Context()).Raw(
+		queryServiceHistoryBucketsSQL,
+		intervalSecs, intervalSecs, serviceID, since,
+	).Rows()
+	if err != nil {
+		return nil, newGormError("%v", err)
 	}
+	defer rows.Close()
 
 	serverMap := singleton.ServerShared.GetList()
-	grouped := make(map[uint64][]model.ServiceHistory)
-	for _, h := range histories {
-		grouped[h.ServerID] = append(grouped[h.ServerID], h)
+	type serverAccum struct {
+		serverName string
+		totalDelay float64
+		totalRows  int64
+		totalUp    uint64
+		totalDown  uint64
+		dps        []model.DataPoint
 	}
+	var order []uint64
+	accums := make(map[uint64]*serverAccum)
+	var invalidRows int64
 
-	for serverID, records := range grouped {
-		server, ok := serverMap[serverID]
-		if !ok || !userCanViewServer(c, server) {
+	for rows.Next() {
+		var r serviceHistoryBucketRow
+		if err := rows.Scan(&r.ServerID, &r.Bucket, &r.DelaySum, &r.RowCount, &r.UpSum, &r.DownSum); err != nil {
+			return nil, newGormError("%v", err)
+		}
+		acc, ok := accums[r.ServerID]
+		if !ok {
+			server, exists := serverMap[r.ServerID]
+			if !exists || !userCanViewServer(c, server) {
+				continue
+			}
+			acc = &serverAccum{serverName: server.Name}
+			accums[r.ServerID] = acc
+			order = append(order, r.ServerID)
+		}
+		acc.totalDelay += r.DelaySum
+		acc.totalRows += r.RowCount
+		acc.totalUp += r.UpSum
+		acc.totalDown += r.DownSum
+
+		if !r.Bucket.Valid {
+			invalidRows += r.RowCount
 			continue
 		}
-		stats := model.ServerServiceStats{
-			ServerID:   serverID,
-			ServerName: server.Name,
+		var delay float64
+		if r.RowCount > 0 {
+			delay = model.FiniteStateValue(r.DelaySum / float64(r.RowCount))
 		}
-
-		var totalDelay float64
-		var totalUp, totalDown uint64
-		dps := make([]model.DataPoint, 0, len(records))
-		for _, r := range records {
-			status := uint8(1)
-			if r.Down > 0 && r.Up == 0 {
-				status = 0
-			}
-			dps = append(dps, model.DataPoint{
-				Timestamp: r.CreatedAt.Unix() * 1000,
-				Delay:     r.AvgDelay,
-				Status:    status,
-			})
-			totalDelay += r.AvgDelay
-			totalUp += r.Up
-			totalDown += r.Down
+		status := uint8(0)
+		if (r.UpSum == 0 && r.DownSum == 0) || r.UpSum > r.DownSum {
+			status = 1
 		}
+		acc.dps = append(acc.dps, model.DataPoint{
+			Timestamp: r.Bucket.Int64 * 1000,
+			Delay:     delay,
+			Status:    status,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, newGormError("%v", err)
+	}
+	if invalidRows > 0 {
+		log.Printf("NEZHA>> service %d history skipped %d rows with unparseable created_at", serviceID, invalidRows)
+	}
 
+	for _, serverID := range order {
+		acc := accums[serverID]
 		var avgDelay float64
-		if len(records) > 0 {
-			avgDelay = totalDelay / float64(len(records))
+		if acc.totalRows > 0 {
+			avgDelay = model.FiniteStateValue(acc.totalDelay / float64(acc.totalRows))
 		}
 		var upPercent float32
-		if totalUp+totalDown > 0 {
-			upPercent = float32(totalUp) / float32(totalUp+totalDown) * 100
+		if acc.totalUp+acc.totalDown > 0 {
+			upPercent = float32(acc.totalUp) / float32(acc.totalUp+acc.totalDown) * 100
 		}
-		stats.Stats = model.ServiceHistorySummary{
-			AvgDelay:   avgDelay,
-			UpPercent:  upPercent,
-			TotalUp:    totalUp,
-			TotalDown:  totalDown,
-			DataPoints: dps,
+		dps := acc.dps
+		if dps == nil {
+			dps = make([]model.DataPoint, 0)
 		}
-		response.Servers = append(response.Servers, stats)
+		response.Servers = append(response.Servers, model.ServerServiceStats{
+			ServerID:   serverID,
+			ServerName: acc.serverName,
+			Stats: model.ServiceHistorySummary{
+				AvgDelay:   avgDelay,
+				UpPercent:  upPercent,
+				TotalUp:    acc.totalUp,
+				TotalDown:  acc.totalDown,
+				DataPoints: dps,
+			},
+		})
 	}
 
 	return response, nil
@@ -289,12 +379,10 @@ func listServerServices(c *gin.Context) ([]*model.ServiceInfos, error) {
 
 	m := singleton.ServerShared.GetList()
 	server, ok := m[serverID]
-	if !ok || server == nil {
+	// Hidden and unknown IDs deliberately share one response so sequential
+	// server IDs cannot be enumerated by callers who may not view them.
+	if !ok || server == nil || !userCanViewServer(c, server) {
 		return nil, singleton.Localizer.ErrorT("server not found")
-	}
-
-	if !userCanViewServer(c, server) {
-		return nil, singleton.Localizer.ErrorT("unauthorized")
 	}
 	_, isMember := c.Get(model.CtxKeyAuthorizedUser)
 
@@ -313,7 +401,11 @@ func listServerServices(c *gin.Context) ([]*model.ServiceInfos, error) {
 	allServices := singleton.ServiceSentinelShared.GetSortedList()
 	services := make([]*model.Service, 0, len(allServices))
 	for _, s := range allServices {
-		if userCanViewService(c, s) {
+		// Filter by type before choosing a backend: TSDB stores per-server
+		// samples for every monitor type, including HTTP GET, while SQLite
+		// stores them for pings only. Without this filter HTTP GET appears in
+		// the network latency chart only when TSDB is enabled (#1175).
+		if model.IsPingMonitorType(uint64(s.Type)) && userCanViewService(c, s) {
 			services = append(services, s)
 		}
 	}
@@ -321,7 +413,7 @@ func listServerServices(c *gin.Context) ([]*model.ServiceInfos, error) {
 	var result []*model.ServiceInfos
 
 	if !singleton.TSDBEnabled() {
-		return queryServerServicesFromDB(serverID, server.Name, period, services)
+		return queryServerServicesFromDB(c.Request.Context(), serverID, server.Name, period, services)
 	}
 
 	historyResults, err := singleton.TSDBShared.QueryServiceHistoryByServerID(serverID, period)
@@ -330,14 +422,8 @@ func listServerServices(c *gin.Context) ([]*model.ServiceInfos, error) {
 	}
 
 	for _, service := range services {
-		if service.Cover == model.ServiceCoverAll {
-			if service.SkipServers[serverID] {
-				continue
-			}
-		} else {
-			if !service.SkipServers[serverID] {
-				continue
-			}
+		if !singleton.ServiceCoversServer(service, serverID) {
+			continue
 		}
 
 		historyResult, ok := historyResults[service.ID]
@@ -368,30 +454,60 @@ func listServerServices(c *gin.Context) ([]*model.ServiceInfos, error) {
 	return result, nil
 }
 
-func queryServerServicesFromDB(serverID uint64, serverName string, period tsdb.QueryPeriod, services []*model.Service) ([]*model.ServiceInfos, error) {
-	since := time.Now().Add(-period.Duration())
-
-	var histories []model.ServiceHistory
-	if err := singleton.DB.Where("server_id = ? AND created_at >= ?", serverID, since).
-		Order("service_id, created_at").Find(&histories).Error; err != nil {
-		return nil, err
+func queryServerServicesFromDB(ctx context.Context, serverID uint64, serverName string, period tsdb.QueryPeriod, services []*model.Service) ([]*model.ServiceInfos, error) {
+	if len(services) == 0 {
+		return nil, nil
 	}
+	since := time.Now().Add(-period.Duration())
+	intervalSecs := downsampleIntervalSeconds(period)
 
-	grouped := make(map[uint64][]model.ServiceHistory)
-	for _, h := range histories {
-		grouped[h.ServiceID] = append(grouped[h.ServiceID], h)
+	// As in queryServiceHistoryFromDB: the request context bounds the
+	// query, and database errors are answered generically.
+	rows, err := singleton.DB.WithContext(ctx).Raw(
+		queryServerServicesBucketsSQL,
+		intervalSecs, intervalSecs, serverID, since,
+	).Rows()
+	if err != nil {
+		return nil, newGormError("%v", err)
+	}
+	defer rows.Close()
+
+	type serviceBucket struct {
+		tsMs  int64
+		delay float64
+	}
+	grouped := make(map[uint64][]serviceBucket)
+	var invalidRows int64
+
+	for rows.Next() {
+		var r serverServiceBucketRow
+		if err := rows.Scan(&r.ServiceID, &r.Bucket, &r.DelaySum, &r.RowCount); err != nil {
+			return nil, newGormError("%v", err)
+		}
+		if !r.Bucket.Valid {
+			invalidRows += r.RowCount
+			continue
+		}
+		var delay float64
+		if r.RowCount > 0 {
+			delay = model.FiniteStateValue(r.DelaySum / float64(r.RowCount))
+		}
+		grouped[r.ServiceID] = append(grouped[r.ServiceID], serviceBucket{
+			tsMs:  r.Bucket.Int64 * 1000,
+			delay: delay,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, newGormError("%v", err)
+	}
+	if invalidRows > 0 {
+		log.Printf("NEZHA>> server %d service history skipped %d rows with unparseable created_at", serverID, invalidRows)
 	}
 
 	var result []*model.ServiceInfos
 	for _, service := range services {
-		if service.Cover == model.ServiceCoverAll {
-			if service.SkipServers[serverID] {
-				continue
-			}
-		} else {
-			if !service.SkipServers[serverID] {
-				continue
-			}
+		if !singleton.ServiceCoversServer(service, serverID) {
+			continue
 		}
 
 		records, ok := grouped[service.ID]
@@ -405,13 +521,13 @@ func queryServerServicesFromDB(serverID uint64, serverName string, period tsdb.Q
 			ServiceName:  service.Name,
 			ServerName:   serverName,
 			DisplayIndex: service.DisplayIndex,
-			CreatedAt:    make([]int64, 0, len(records)),
-			AvgDelay:     make([]float64, 0, len(records)),
+			CreatedAt:    make([]int64, len(records)),
+			AvgDelay:     make([]float64, len(records)),
 		}
 
-		for _, r := range records {
-			infos.CreatedAt = append(infos.CreatedAt, r.CreatedAt.Truncate(time.Minute).Unix()*1000)
-			infos.AvgDelay = append(infos.AvgDelay, r.AvgDelay)
+		for i, r := range records {
+			infos.CreatedAt[i] = r.tsMs
+			infos.AvgDelay[i] = r.delay
 		}
 
 		result = append(result, infos)
@@ -446,7 +562,7 @@ func listServerWithServices(c *gin.Context) ([]uint64, error) {
 			}
 		} else {
 			// 只包含指定的服务器
-			for serverID, enabled := range service.SkipServers {
+			for serverID, enabled := range singleton.ServiceSelectedServers(service) {
 				if enabled {
 					serverIDSet[serverID] = true
 				}
@@ -468,6 +584,10 @@ func listServerWithServices(c *gin.Context) ([]uint64, error) {
 	return ret, nil
 }
 
+// Keep group validation, persistence and publication together. A group deletion
+// must not race a service edit that has already validated the old selection.
+var serviceWriteMu sync.Mutex
+
 // Create service
 // @Summary Create service
 // @Security BearerAuth
@@ -487,6 +607,12 @@ func createService(c *gin.Context) (uint64, error) {
 	if err := model.ValidateServiceMonitorType(uint64(mf.Type)); err != nil {
 		return 0, err
 	}
+	if err := model.ValidateServiceLatency(mf.MinLatency, mf.MaxLatency); err != nil {
+		return 0, err
+	}
+	if err := model.ValidateServiceTarget(strings.TrimSpace(mf.Target)); err != nil {
+		return 0, err
+	}
 
 	if !isValidServiceCover(mf.Cover) {
 		return 0, singleton.Localizer.ErrorT("permission denied")
@@ -500,6 +626,7 @@ func createService(c *gin.Context) (uint64, error) {
 	m.Target = strings.TrimSpace(mf.Target)
 	m.Type = mf.Type
 	m.SkipServers = mf.SkipServers
+	m.ServerGroupIDs = mf.ServerGroupIDs
 	m.Cover = mf.Cover
 	m.DisplayIndex = mf.DisplayIndex
 	m.Notify = mf.Notify
@@ -513,6 +640,16 @@ func createService(c *gin.Context) (uint64, error) {
 	m.RecoverTriggerTasks = mf.RecoverTriggerTasks
 	m.FailTriggerTasks = mf.FailTriggerTasks
 
+	// Before normalization, which drops unknown task IDs and so let them
+	// through while another user's were refused.
+	if err := checkTriggerTaskReferences(c, nil, m.FailTriggerTasks, m.RecoverTriggerTasks); err != nil {
+		return 0, err
+	}
+	serviceWriteMu.Lock()
+	defer serviceWriteMu.Unlock()
+	if err := normalizeServiceReferences(c, &m, nil); err != nil {
+		return 0, err
+	}
 	if err := validateServers(c, &m); err != nil {
 		return 0, err
 	}
@@ -554,24 +691,39 @@ func updateService(c *gin.Context) (any, error) {
 	if err := model.ValidateServiceMonitorType(uint64(mf.Type)); err != nil {
 		return nil, err
 	}
+	if err := model.ValidateServiceLatency(mf.MinLatency, mf.MaxLatency); err != nil {
+		return nil, err
+	}
+	if err := model.ValidateServiceTarget(strings.TrimSpace(mf.Target)); err != nil {
+		return nil, err
+	}
 
 	if !isValidServiceCover(mf.Cover) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
 
+	serviceWriteMu.Lock()
+	defer serviceWriteMu.Unlock()
 	var m model.Service
 	if err := singleton.DB.First(&m, id).Error; err != nil {
-		return nil, singleton.Localizer.ErrorT("service id %d does not exist", id)
+		return nil, missingResourceError(c, singleton.Localizer.ErrorT("service id %d does not exist", id))
 	}
 
 	if !m.HasPermission(c) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
+	// Previously stored references can be pruned on edit.
+	storedSkipServers := m.SkipServers
+	storedTriggerTasks := slices.Concat(m.FailTriggerTasks, m.RecoverTriggerTasks)
 
 	m.Name = mf.Name
 	m.Target = strings.TrimSpace(mf.Target)
 	m.Type = mf.Type
 	m.SkipServers = mf.SkipServers
+	// Older clients omit group IDs. An explicit empty array clears the selection.
+	if mf.ServerGroupIDs != nil || mf.Cover != model.ServiceCoverIgnoreAll {
+		m.ServerGroupIDs = mf.ServerGroupIDs
+	}
 	m.Cover = mf.Cover
 	m.DisplayIndex = mf.DisplayIndex
 	m.Notify = mf.Notify
@@ -585,6 +737,14 @@ func updateService(c *gin.Context) (any, error) {
 	m.RecoverTriggerTasks = mf.RecoverTriggerTasks
 	m.FailTriggerTasks = mf.FailTriggerTasks
 
+	// Before normalization, which drops unknown task IDs and so let them
+	// through while another user's were refused.
+	if err := checkTriggerTaskReferences(c, storedTriggerTasks, m.FailTriggerTasks, m.RecoverTriggerTasks); err != nil {
+		return 0, err
+	}
+	if err := normalizeServiceReferences(c, &m, storedSkipServers); err != nil {
+		return nil, err
+	}
 	if err := validateServers(c, &m); err != nil {
 		return 0, err
 	}
@@ -618,6 +778,8 @@ func batchDeleteService(c *gin.Context) (any, error) {
 		return nil, err
 	}
 
+	serviceWriteMu.Lock()
+	defer serviceWriteMu.Unlock()
 	if !singleton.ServiceSentinelShared.CheckPermission(c, slices.Values(ids)) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
@@ -635,13 +797,19 @@ func batchDeleteService(c *gin.Context) (any, error) {
 		}
 	}
 
+	// Only the caller's rows: see deletableRowIDs.
+	var deleted []uint64
 	err := singleton.DB.Transaction(func(tx *gorm.DB) error {
-		return tx.Unscoped().Delete(&model.Service{}, "id in (?)", ids).Error
+		var err error
+		if deleted, err = deletableRowIDs(tx, c, &model.Service{}, ids); err != nil || len(deleted) == 0 {
+			return err
+		}
+		return tx.Unscoped().Delete(&model.Service{}, "id in (?)", deleted).Error
 	})
 	if err != nil {
-		return nil, err
+		return nil, batchDeleteError(err)
 	}
-	singleton.ServiceSentinelShared.Delete(ids)
+	singleton.ServiceSentinelShared.Delete(deleted)
 	singleton.ServiceSentinelShared.UpdateServiceList()
 	return nil, nil
 }
@@ -651,9 +819,37 @@ func validateServers(c *gin.Context, ss *model.Service) error {
 		return err
 	}
 
+	if len(ss.ServerGroupIDs) > 0 {
+		if ss.Cover != model.ServiceCoverIgnoreAll || patHasServerWhitelist(c) {
+			return singleton.Localizer.ErrorT("permission denied")
+		}
+		slices.Sort(ss.ServerGroupIDs)
+		ss.ServerGroupIDs = slices.Compact(ss.ServerGroupIDs)
+		// Restrict references to groups controlled by the service owner, allowing
+		// administrator services and groups (including legacy user_id=0 rows) to
+		// work together. A member must never be able to expand an administrator's
+		// service by editing a member-owned group.
+		if len(ss.ServerGroupIDs) > 256 || ss.ServerGroupIDs[0] == 0 {
+			return singleton.Localizer.ErrorT("have invalid server id")
+		}
+		var groups []model.ServerGroup
+		if err := singleton.DB.Select("id", "user_id").Where("id IN ?", ss.ServerGroupIDs).Find(&groups).Error; err != nil {
+			return newGormError("%v", err)
+		}
+		if len(groups) != len(ss.ServerGroupIDs) {
+			return singleton.Localizer.ErrorT("permission denied")
+		}
+		for _, group := range groups {
+			if !singleton.ServiceCanUseServerGroup(ss.GetUserID(), group.UserID) {
+				return singleton.Localizer.ErrorT("permission denied")
+			}
+		}
+	}
 	if err := rejectImplicitServiceCoverForLimitedPAT(c, ss.Cover, ss.SkipServers, ss.GetUserID()); err != nil {
 		return err
 	}
+	// 受限 PAT 的 CoverAll 必须固化为写入时可达的服务器（GHSA-53gj-x4j5-53vc）。
+	pinServiceCoverAllForLimitedPAT(c, ss)
 
 	if !singleton.CronShared.CheckPermission(c, slices.Values(ss.FailTriggerTasks)) {
 		return singleton.Localizer.ErrorT("permission denied")

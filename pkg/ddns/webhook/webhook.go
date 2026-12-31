@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -37,6 +38,12 @@ var requestTypes = map[uint8]string{
 	methodPUT:    "PUT",
 }
 
+var errInvalidURL = errors.New("invalid webhook URL")
+
+// newRestrictedHTTPClient is swapped out by tests only, to reach a local test
+// server that the restricted client refuses on purpose.
+var newRestrictedHTTPClient = utils.NewRestrictedHTTPClient
+
 // Internal use
 type Provider struct {
 	ipAddr     string
@@ -63,20 +70,44 @@ func (provider *Provider) SetRecords(ctx context.Context, zone string,
 			// by a single DNS resolution. Do not swap the client for utils.HttpClient.
 			req, client, err := provider.prepareRequest(ctx)
 			if err != nil {
-				return nil, fmt.Errorf("failed to update a domain: %s. Cause by: %v", provider.domain, err)
+				return nil, fmt.Errorf("failed to update a domain: %s. Cause by: %v", provider.domain, withoutRequestURL(err))
 			}
 			resp, err := client.Do(req)
 			if err != nil {
-				return nil, fmt.Errorf("failed to update a domain: %s. Cause by: %v", provider.domain, err)
+				return nil, fmt.Errorf("failed to update a domain: %s. Cause by: %v", provider.domain, withoutRequestURL(err))
 			}
 			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
+			// A response alone does not mean the record was updated: report
+			// anything but 2xx as a failure so that it is retried and logged.
+			// Redirects are not followed, so 3xx fails as well. Only the code
+			// is reported; the status text and body are written by the peer.
+			if resp.StatusCode < 200 || resp.StatusCode > 299 {
+				return nil, fmt.Errorf("failed to update a domain: %s. Cause by: unexpected HTTP status code %d", provider.domain, resp.StatusCode)
+			}
 		default:
 			return nil, fmt.Errorf("unsupported record type: %T", rec)
 		}
 	}
 
 	return recs, nil
+}
+
+// withoutRequestURL strips the request URL from net/url and net/http errors.
+// The webhook URL is a stored credential (tokens in path or query, with
+// #access_id# / #access_secret# already expanded) and the DDNS worker writes
+// the error returned by SetRecords to the dashboard log.
+func withoutRequestURL(err error) error {
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+	if urlErr.Op == "parse" {
+		// The cause quotes pieces of the URL as well (a bad escape, or part
+		// of an unescaped password taken for a port).
+		return errInvalidURL
+	}
+	return fmt.Errorf("%s: %w", urlErr.Op, urlErr.Err)
 }
 
 func (provider *Provider) prepareRequest(ctx context.Context) (*http.Request, *http.Client, error) {
@@ -86,7 +117,7 @@ func (provider *Provider) prepareRequest(ctx context.Context) (*http.Request, *h
 	}
 	// Single SSRF check + dial pin; the returned client must be used by callers
 	// so the dialer's pinned IP and the validated URL stay in sync.
-	client, err := utils.NewRestrictedHTTPClient(u.String(), false)
+	client, err := newRestrictedHTTPClient(u.String(), false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -96,8 +127,9 @@ func (provider *Provider) prepareRequest(ctx context.Context) (*http.Request, *h
 		return nil, nil, err
 	}
 
-	headers, err := utils.GjsonIter(
-		provider.formatWebhookString(provider.DDNSProfile.WebhookHeaders))
+	// Parse the template before expanding the placeholders, so that a value
+	// cannot add or replace headers.
+	headers, err := utils.GjsonIter(strings.TrimSpace(provider.DDNSProfile.WebhookHeaders))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -110,7 +142,7 @@ func (provider *Provider) prepareRequest(ctx context.Context) (*http.Request, *h
 	provider.setContentType(req)
 
 	for k, v := range headers {
-		req.Header.Set(k, v)
+		req.Header.Set(provider.formatWebhookString(k, nil), provider.formatWebhookString(v, nil))
 	}
 
 	return req, client, nil
@@ -139,7 +171,7 @@ func (provider *Provider) reqUrl() (*url.URL, error) {
 	q := u.Query()
 	for p, vals := range q {
 		for n, v := range vals {
-			vals[n] = provider.formatWebhookString(v)
+			vals[n] = provider.formatWebhookString(v, nil)
 		}
 		q[p] = vals
 	}
@@ -156,7 +188,10 @@ func (provider *Provider) reqBody() (string, error) {
 
 	switch provider.DDNSProfile.WebhookRequestType {
 	case requestTypeJSON:
-		return provider.formatWebhookString(provider.DDNSProfile.WebhookRequestBody), nil
+		return provider.formatWebhookString(provider.DDNSProfile.WebhookRequestBody, func(v string) string {
+			vBytes, _ := json.Marshal(v)
+			return string(vBytes)[1 : len(vBytes)-1]
+		}), nil
 	case requestTypeForm:
 		data, err := utils.GjsonIter(provider.DDNSProfile.WebhookRequestBody)
 		if err != nil {
@@ -164,7 +199,7 @@ func (provider *Provider) reqBody() (string, error) {
 		}
 		params := url.Values{}
 		for k, v := range data {
-			params.Add(k, provider.formatWebhookString(v))
+			params.Add(k, provider.formatWebhookString(v, nil))
 		}
 		return params.Encode(), nil
 	default:
@@ -172,14 +207,22 @@ func (provider *Provider) reqBody() (string, error) {
 	}
 }
 
-func (provider *Provider) formatWebhookString(s string) string {
+// formatWebhookString expands the placeholders in s. The values are not
+// written by the author of the template (#domain# may be a server's DDNS
+// domain override), so mod must encode them for the syntax s is written in;
+// it may be nil only if the caller encodes the result as a whole.
+func (provider *Provider) formatWebhookString(s string, mod func(string) string) string {
+	if mod == nil {
+		mod = func(v string) string { return v }
+	}
+
 	r := strings.NewReplacer(
-		"#ip#", provider.ipAddr,
-		"#domain#", provider.domain,
-		"#type#", provider.ipType,
-		"#record#", provider.recordType,
-		"#access_id#", provider.DDNSProfile.AccessID,
-		"#access_secret#", provider.DDNSProfile.AccessSecret,
+		"#ip#", mod(provider.ipAddr),
+		"#domain#", mod(provider.domain),
+		"#type#", mod(provider.ipType),
+		"#record#", mod(provider.recordType),
+		"#access_id#", mod(provider.DDNSProfile.AccessID),
+		"#access_secret#", mod(provider.DDNSProfile.AccessSecret),
 		"\r", "",
 	)
 

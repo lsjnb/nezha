@@ -39,6 +39,8 @@ func canonicalRoutes() []scopedRoute {
 		{"POST", "/api/v1/batch-delete/server", "nezha:inventory:delete"},
 		{"POST", "/api/v1/batch-move/server", "nezha:server:write"},
 		{"POST", "/api/v1/force-update/server", "nezha:server:write"},
+		{"POST", "/api/v1/force-update/dashboard", "nezha:server:write"},
+		{"GET", "/api/v1/force-update/dashboard/{id}", "nezha:server:write"},
 		{"POST", "/api/v1/server-group", "nezha:server:write"},
 		{"PATCH", "/api/v1/server-group/{id}", "nezha:server:write"},
 		{"POST", "/api/v1/batch-delete/server-group", "nezha:inventory:delete"},
@@ -108,6 +110,10 @@ func canonicalRoutes() []scopedRoute {
 		{"POST", "/api/v1/online-user/batch-block", "nezha:admin:*"},
 		{"PATCH", "/api/v1/setting", "nezha:admin:*"},
 		{"POST", "/api/v1/maintenance", "nezha:admin:*"},
+		{"GET", "/api/v1/database/usage", "nezha:admin:*"},
+		{"POST", "/api/v1/database/history-cleanup", "nezha:admin:*"},
+		{"POST", "/api/v1/database/compact", "nezha:admin:*"},
+		{"PUT", "/api/v1/database/history-retention", "nezha:admin:*"},
 	}
 }
 

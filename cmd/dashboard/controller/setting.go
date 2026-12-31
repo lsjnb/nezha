@@ -2,6 +2,7 @@ package controller
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 
@@ -29,18 +30,19 @@ func listConfig(c *gin.Context) (*model.SettingResponse, error) {
 		isAdmin = user.Role.IsAdmin()
 	}
 
-	config := *singleton.Conf
+	config := singleton.Conf.SettingsSnapshot()
 	config.Language = strings.ReplaceAll(config.Language, "_", "-")
 
 	conf := model.SettingResponse{
 		Config: model.Setting{
+			NATMemberDomains:               config.NATMemberDomains,
 			ConfigForGuests:                config.ConfigForGuests,
 			ConfigDashboard:                config.ConfigDashboard,
 			IgnoredIPNotificationServerIDs: config.IgnoredIPNotificationServerIDs,
 			Oauth2Providers:                config.Oauth2Providers,
 		},
 		Version:           singleton.Version,
-		FrontendTemplates: singleton.FrontendTemplates,
+		FrontendTemplates: singleton.Conf.AvailableFrontendTemplates(),
 		TSDBEnabled:       singleton.TSDBEnabled(),
 	}
 
@@ -48,8 +50,9 @@ func listConfig(c *gin.Context) (*model.SettingResponse, error) {
 		configForGuests := config.ConfigForGuests
 		var configDashboard model.ConfigDashboard
 		if authorized {
-			configDashboard.AgentTLS = singleton.Conf.AgentTLS
-			configDashboard.InstallHost = singleton.Conf.InstallHost
+			configDashboard.AgentTLS = config.AgentTLS
+			// Reuse the committed snapshot instead of racing host persistence/rollback.
+			configDashboard.InstallHost = config.InstallHost
 		}
 		conf = model.SettingResponse{
 			Config: model.Setting{
@@ -81,7 +84,7 @@ func updateConfig(c *gin.Context) (any, error) {
 		return nil, err
 	}
 	var userTemplateValid bool
-	for _, v := range singleton.FrontendTemplates {
+	for _, v := range singleton.Conf.AvailableFrontendTemplates() {
 		if !userTemplateValid && v.Path == sf.UserTemplate && !v.IsAdmin {
 			userTemplateValid = true
 		}
@@ -92,41 +95,67 @@ func updateConfig(c *gin.Context) (any, error) {
 	if !userTemplateValid {
 		return nil, errors.New("invalid user template")
 	}
-
-	singleton.Conf.Language = strings.ReplaceAll(sf.Language, "-", "_")
-
-	singleton.Conf.EnableIPChangeNotification = sf.EnableIPChangeNotification
-	singleton.Conf.EnablePlainIPInNotification = sf.EnablePlainIPInNotification
-	if sf.AllowJWTIPChange != nil {
-		singleton.Conf.SetJWTIPChangeAllowed(*sf.AllowJWTIPChange)
+	// 全部输入校验必须先于任何对 singleton.Conf 的写入：任一字段非法都应
+	// 整体拒绝，避免"请求以错误收场、先处理的字段却已生效"的半提交状态
+	if sf.OnlineStatsDays != nil &&
+		(*sf.OnlineStatsDays < model.MinOnlineStatsDays || *sf.OnlineStatsDays > model.MaxOnlineStatsDays) {
+		return nil, fmt.Errorf("online_stats_days must be between %d and %d", model.MinOnlineStatsDays, model.MaxOnlineStatsDays)
 	}
-	singleton.Conf.Cover = sf.Cover
-	singleton.Conf.InstallHost = sf.InstallHost
-	singleton.Conf.DashboardHost = sf.DashboardHost
-	singleton.Conf.ReservedHosts = sf.ReservedHosts
-	singleton.Conf.IgnoredIPNotification = sf.IgnoredIPNotification
-	singleton.Conf.IPChangeNotificationGroupID = sf.IPChangeNotificationGroupID
-	singleton.Conf.SiteName = sf.SiteName
-	singleton.Conf.DNSServers = sf.DNSServers
-	singleton.Conf.CustomCode = sf.CustomCode
-	singleton.Conf.CustomCodeDashboard = sf.CustomCodeDashboard
-	singleton.Conf.WebRealIPHeader = sf.WebRealIPHeader
-	singleton.Conf.AgentRealIPHeader = sf.AgentRealIPHeader
-	singleton.Conf.AgentTLS = sf.AgentTLS
-	singleton.Conf.UserTemplate = sf.UserTemplate
-	mcpWasEnabled := singleton.Conf.MCPEnabled()
-	mcpNext := resolveSettingEnableMCP(sf.EnableMCP, mcpWasEnabled)
 
-	if err := applyEnableMCPTransition(
-		mcpWasEnabled, mcpNext,
-		singleton.Conf.SetMCPEnabled,
-		singleton.Conf.Save,
-		fireMCPKillSwitch,
-	); err != nil {
+	domains, err := singleton.ValidateNATMemberDomains(sf.NATMemberDomains, sf.DashboardHost, sf.InstallHost, sf.ReservedHosts, singleton.Conf.ListenHost)
+	if err != nil {
+		return nil, err
+	}
+	sf.NATMemberDomains = domains
+
+	// Every field below is assigned and persisted under the config write
+	// lock: another request's save (PUT /database/history-retention) must not
+	// marshal the settings halfway through this handler.
+	var language string
+	if err := singleton.Conf.WithWriteLock(func(save func() error) error {
+		return singleton.Conf.CommitFrontendSelection(&sf.UserTemplate, nil, func() error {
+			return singleton.Conf.CommitNATDomainPolicy(sf, func() error {
+				singleton.Conf.Language = strings.ReplaceAll(sf.Language, "-", "_")
+				// Read under the lock: OnUpdateLang below runs after it is
+				// released, where a concurrent request may already be
+				// assigning the next language.
+				language = singleton.Conf.Language
+
+				singleton.Conf.EnableIPChangeNotification = sf.EnableIPChangeNotification
+				singleton.Conf.EnablePlainIPInNotification = sf.EnablePlainIPInNotification
+				if sf.AllowJWTIPChange != nil {
+					singleton.Conf.SetJWTIPChangeAllowed(*sf.AllowJWTIPChange)
+				}
+				singleton.Conf.Cover = sf.Cover
+				singleton.Conf.IgnoredIPNotification = sf.IgnoredIPNotification
+				singleton.Conf.IPChangeNotificationGroupID = sf.IPChangeNotificationGroupID
+				singleton.Conf.SiteName = sf.SiteName
+				singleton.Conf.DNSServers = sf.DNSServers
+				singleton.Conf.CustomCode = sf.CustomCode
+				singleton.Conf.CustomCodeDashboard = sf.CustomCodeDashboard
+				singleton.Conf.WebRealIPHeader = sf.WebRealIPHeader
+				singleton.Conf.AgentRealIPHeader = sf.AgentRealIPHeader
+				singleton.Conf.AgentTLS = sf.AgentTLS
+				return singleton.Conf.CommitOnlineHistoryRetention(sf.OnlineStatsDays, func() error {
+					mcpWasEnabled := singleton.Conf.MCPEnabled()
+					mcpNext := resolveSettingEnableMCP(sf.EnableMCP, mcpWasEnabled)
+					return applyEnableMCPTransition(
+						mcpWasEnabled, mcpNext,
+						singleton.Conf.SetMCPEnabled,
+						save,
+						fireMCPKillSwitch,
+					)
+				})
+			})
+		})
+	}); err != nil {
 		return nil, newGormError("%v", err)
 	}
 
-	singleton.OnUpdateLang(singleton.Conf.Language)
+	// applyEnableMCPTransition already persisted every setting, even when MCP
+	// is unchanged. A second save could fail after irreversible cleanup.
+
+	singleton.OnUpdateLang(language)
 	return nil, nil
 }
 
@@ -179,12 +208,11 @@ func resolveOptionalBool(formValue *bool, current bool) bool {
 // @Summary Perform maintenance
 // @Security BearerAuth
 // @Schemes
-// @Description Perform system maintenance (SQLite VACUUM and TSDB maintenance)
+// @Description Perform system maintenance, as the weekly maintenance does: gives the free pages of the SQLite database back to the file system and runs the TSDB maintenance. SQLite is not compacted when it has few free pages (under 10% and under 64 MiB); a database in incremental auto_vacuum mode is compacted in short batches; another one gets a full VACUUM only when it is expected to take at most 3 s, otherwise it is skipped (see vacuum_recommended in GET /database/usage). Skips are logged. Returns an error while another database cleanup or maintenance runs.
 // @Tags admin required
 // @Produce json
 // @Success 200 {object} model.CommonResponse[any]
 // @Router /maintenance [post]
 func runMaintenance(c *gin.Context) (any, error) {
-	singleton.PerformMaintenance()
-	return nil, nil
+	return nil, localizeDatabaseError(singleton.PerformMaintenance())
 }

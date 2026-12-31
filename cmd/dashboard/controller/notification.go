@@ -55,6 +55,9 @@ func listNotification(c *gin.Context) ([]*model.Notification, error) {
 // @Success 200 {object} model.CommonResponse[any]
 // @Router /notification [post]
 func createNotification(c *gin.Context) (uint64, error) {
+	if patHasServerWhitelist(c) {
+		return 0, singleton.Localizer.ErrorT("permission denied")
+	}
 	var nf model.NotificationForm
 	if err := c.ShouldBindJSON(&nf); err != nil {
 		return 0, err
@@ -106,6 +109,9 @@ func createNotification(c *gin.Context) (uint64, error) {
 // @Success 200 {object} model.CommonResponse[any]
 // @Router /notification/{id} [patch]
 func updateNotification(c *gin.Context) (any, error) {
+	if patHasServerWhitelist(c) {
+		return nil, singleton.Localizer.ErrorT("permission denied")
+	}
 	idStr := c.Param("id")
 	id, err := strconv.ParseUint(idStr, 10, 64)
 	if err != nil {
@@ -118,7 +124,7 @@ func updateNotification(c *gin.Context) (any, error) {
 
 	var n model.Notification
 	if err := singleton.DB.First(&n, id).Error; err != nil {
-		return nil, singleton.Localizer.ErrorT("notification id %d does not exist", id)
+		return nil, missingResourceError(c, singleton.Localizer.ErrorT("notification id %d does not exist", id))
 	}
 
 	if !n.HasPermission(c) {
@@ -176,6 +182,9 @@ func updateNotification(c *gin.Context) (any, error) {
 // @Success 200 {object} model.CommonResponse[any]
 // @Router /batch-delete/notification [post]
 func batchDeleteNotification(c *gin.Context) (any, error) {
+	if patHasServerWhitelist(c) {
+		return nil, singleton.Localizer.ErrorT("permission denied")
+	}
 	var n []uint64
 	if c.Request != nil && c.Request.Body != nil {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, notificationBatchDeleteMaxBodyBytes)
@@ -188,20 +197,26 @@ func batchDeleteNotification(c *gin.Context) (any, error) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
 
+	// Only the caller's rows: see deletableRowIDs.
+	var deleted []uint64
 	err := singleton.DB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Unscoped().Delete(&model.Notification{}, "id in (?)", n).Error; err != nil {
+		var err error
+		if deleted, err = deletableRowIDs(tx, c, &model.Notification{}, n); err != nil || len(deleted) == 0 {
 			return err
 		}
-		if err := tx.Unscoped().Delete(&model.NotificationGroupNotification{}, "notification_id in (?)", n).Error; err != nil {
+		if err := tx.Unscoped().Delete(&model.Notification{}, "id in (?)", deleted).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().Delete(&model.NotificationGroupNotification{}, "notification_id in (?)", deleted).Error; err != nil {
 			return err
 		}
 		return nil
 	})
 
 	if err != nil {
-		return nil, newGormError("%v", err)
+		return nil, batchDeleteError(err)
 	}
 
-	singleton.NotificationShared.Delete(n)
+	singleton.NotificationShared.Delete(deleted)
 	return nil, nil
 }

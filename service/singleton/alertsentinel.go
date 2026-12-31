@@ -3,11 +3,11 @@ package singleton
 import (
 	"fmt"
 	"log"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/jinzhu/copier"
 
 	"github.com/lsjnb/nezha/model"
 )
@@ -36,10 +36,75 @@ var (
 	alertEventSequence            atomic.Uint64
 )
 
+// cycleTransferStatsMu guards the maps inside AlertsCycleTransferStatsStore
+// entries. The alert evaluator writes them and the public /service endpoint
+// reads them, and both hold AlertsLock for reading only, so AlertsLock does not
+// keep them apart. Go aborts the whole process on a concurrent map read and
+// write. Always taken after AlertsLock.
+var cycleTransferStatsMu sync.Mutex
+
+// CopyAlertRules omits expired adjustments without changing persisted rules.
+// The evaluator can initialize its caches while holding AlertsLock for reading.
+func CopyAlertRules() []*model.AlertRule {
+	AlertsLock.RLock()
+	defer AlertsLock.RUnlock()
+	cycleTransferStatsMu.Lock()
+	defer cycleTransferStatsMu.Unlock()
+
+	alerts := make([]*model.AlertRule, 0, len(Alerts))
+	for _, stored := range Alerts {
+		if stored == nil {
+			continue
+		}
+		alert := *stored
+		alert.Rules = slices.Clone(stored.Rules)
+		for i, rule := range alert.Rules {
+			if rule == nil {
+				continue
+			}
+			view := *rule
+			view.NextTransferAt = nil
+			view.LastCycleStatus = nil
+			if len(rule.CycleAdjustments) > 0 {
+				start := rule.GetTransferDurationStart()
+				view.CycleAdjustments = maps.Clone(rule.CycleAdjustments)
+				maps.DeleteFunc(view.CycleAdjustments, func(_ uint64, adjustment model.CycleAdjustment) bool {
+					return !adjustment.PeriodStart.Equal(start)
+				})
+			}
+			alert.Rules[i] = &view
+		}
+		alerts = append(alerts, &alert)
+	}
+	return alerts
+}
+
+// CopyCycleTransferStats returns a copy of the cycle transfer statistics that
+// shares no map with the store and is safe to read and filter without a lock.
+func CopyCycleTransferStats() map[uint64]model.CycleTransferStats {
+	AlertsLock.RLock()
+	defer AlertsLock.RUnlock()
+	cycleTransferStatsMu.Lock()
+	defer cycleTransferStatsMu.Unlock()
+
+	copied := make(map[uint64]model.CycleTransferStats, len(AlertsCycleTransferStatsStore))
+	for alertID, stats := range AlertsCycleTransferStatsStore {
+		if stats == nil {
+			continue
+		}
+		statsCopy := *stats
+		statsCopy.ServerName = maps.Clone(stats.ServerName)
+		statsCopy.Transfer = maps.Clone(stats.Transfer)
+		statsCopy.NextUpdate = maps.Clone(stats.NextUpdate)
+		copied[alertID] = statsCopy
+	}
+	return copied
+}
+
 type alertDeliveryEntry struct {
 	cancel chan struct{}
 	done   chan struct{}
-	sendMu *sync.Mutex
+	sendCh chan struct{} // one-slot lock shared by successive deliveries of one alert/server pair
 }
 
 type alertDeliveryPhase uint8
@@ -110,12 +175,12 @@ func startAlertDelivery(alert *model.AlertRule, server *model.Server, message, m
 	if alertDeliveries[alert.ID] == nil {
 		alertDeliveries[alert.ID] = make(map[uint64]*alertDeliveryEntry)
 	}
-	sendMu := new(sync.Mutex)
+	sendCh := make(chan struct{}, 1)
 	if old := alertDeliveries[alert.ID][server.ID]; old != nil {
 		close(old.cancel)
-		sendMu = old.sendMu
+		sendCh = old.sendCh
 	}
-	entry := &alertDeliveryEntry{cancel: make(chan struct{}), done: make(chan struct{}), sendMu: sendMu}
+	entry := &alertDeliveryEntry{cancel: make(chan struct{}), done: make(chan struct{}), sendCh: sendCh}
 	alertDeliveries[alert.ID][server.ID] = entry
 	alertDeliveryMu.Unlock()
 
@@ -126,9 +191,15 @@ func startAlertDelivery(alert *model.AlertRule, server *model.Server, message, m
 		runAlertDelivery(entry.cancel, func() bool {
 			// Serialize incident/recovery delivery for this alert/server pair.
 			// A recovery can cancel a pending incident, but never overtake an
-			// already-running network request.
-			entry.sendMu.Lock()
-			defer entry.sendMu.Unlock()
+			// already-running network request. A superseded delivery stops
+			// waiting for that request instead of queueing behind it, so a
+			// flapping server cannot pile up goroutines behind a stalled send.
+			select {
+			case entry.sendCh <- struct{}{}:
+				defer func() { <-entry.sendCh }()
+			case <-entry.cancel:
+				return true
+			}
 			select {
 			case <-entry.cancel:
 				return true
@@ -223,6 +294,18 @@ func AlertSentinelStart() {
 func OnRefreshOrAddAlert(alert *model.AlertRule) {
 	AlertsLock.Lock()
 	defer AlertsLock.Unlock()
+	if alertsStore == nil {
+		alertsStore = make(map[uint64]map[uint64][]model.TimedAlertPoint)
+	}
+	if alertsPrevState == nil {
+		alertsPrevState = make(map[uint64]map[uint64]uint8)
+	}
+	if alertsLastMetricSeq == nil {
+		alertsLastMetricSeq = make(map[uint64]map[uint64]uint64)
+	}
+	if AlertsCycleTransferStatsStore == nil {
+		AlertsCycleTransferStatsStore = make(map[uint64]*model.CycleTransferStats)
+	}
 	cancelAlertDeliveries(alert.ID)
 	delete(alertsStore, alert.ID)
 	delete(alertsPrevState, alert.ID)
@@ -261,6 +344,109 @@ func OnDeleteAlert(id []uint64) {
 		Alerts = currentAlerts
 		delete(AlertsCycleTransferStatsStore, i)
 	}
+}
+
+// OnServersDeleted publishes updated alert rules and clears per-server alert
+// state and statistics for deleted servers.
+func OnServersDeleted(rulesByAlert map[uint64][]*model.Rule, deletedServerIDs []uint64) {
+	if len(rulesByAlert) == 0 && len(deletedServerIDs) == 0 {
+		return
+	}
+	AlertsLock.Lock()
+	cycleTransferStatsMu.Lock()
+
+	for _, sid := range deletedServerIDs {
+		for alertID := range alertsStore {
+			delete(alertsStore[alertID], sid)
+		}
+		for alertID := range alertsPrevState {
+			delete(alertsPrevState[alertID], sid)
+		}
+		for alertID := range alertsLastMetricSeq {
+			delete(alertsLastMetricSeq[alertID], sid)
+		}
+		for _, alert := range Alerts {
+			if alert == nil {
+				continue
+			}
+			if stats := AlertsCycleTransferStatsStore[alert.ID]; stats != nil {
+				delete(stats.ServerName, sid)
+				delete(stats.Transfer, sid)
+				delete(stats.NextUpdate, sid)
+			}
+		}
+	}
+
+	for i, alert := range Alerts {
+		if alert == nil {
+			continue
+		}
+		updatedRules, hasRuleUpdates := rulesByAlert[alert.ID]
+		needsClone := hasRuleUpdates
+		if !needsClone && len(deletedServerIDs) > 0 {
+			for _, rule := range alert.Rules {
+				if rule == nil {
+					continue
+				}
+				if hasAnyServerKey(rule.NextTransferAt, deletedServerIDs) || hasAnyServerKey(rule.LastCycleStatus, deletedServerIDs) {
+					needsClone = true
+					break
+				}
+			}
+		}
+		if !needsClone {
+			continue
+		}
+		nextAlert := *alert
+		nextAlert.Rules = slices.Clone(alert.Rules)
+		for j, rule := range nextAlert.Rules {
+			if rule == nil {
+				continue
+			}
+			nextRule := *rule
+			if hasRuleUpdates && j < len(updatedRules) && updatedRules[j] != nil {
+				if updatedRules[j].Ignore != nil {
+					nextRule.Ignore = maps.Clone(updatedRules[j].Ignore)
+				} else {
+					nextRule.Ignore = nil
+				}
+				if updatedRules[j].CycleAdjustments != nil {
+					nextRule.CycleAdjustments = maps.Clone(updatedRules[j].CycleAdjustments)
+				} else {
+					nextRule.CycleAdjustments = nil
+				}
+			}
+			if hasAnyServerKey(nextRule.NextTransferAt, deletedServerIDs) {
+				nextRule.NextTransferAt = maps.Clone(nextRule.NextTransferAt)
+				for _, sid := range deletedServerIDs {
+					delete(nextRule.NextTransferAt, sid)
+				}
+			}
+			if hasAnyServerKey(nextRule.LastCycleStatus, deletedServerIDs) {
+				nextRule.LastCycleStatus = maps.Clone(nextRule.LastCycleStatus)
+				for _, sid := range deletedServerIDs {
+					delete(nextRule.LastCycleStatus, sid)
+				}
+			}
+			nextAlert.Rules[j] = &nextRule
+		}
+		Alerts[i] = &nextAlert
+	}
+
+	cycleTransferStatsMu.Unlock()
+	AlertsLock.Unlock()
+}
+
+func hasAnyServerKey[V any](m map[uint64]V, ids []uint64) bool {
+	if len(m) == 0 {
+		return false
+	}
+	for _, id := range ids {
+		if _, ok := m[id]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // checkStatus 检查报警规则并发送报警
@@ -315,7 +501,7 @@ func checkStatusForServer(alert *model.AlertRule, server *model.Server) {
 		}
 	}
 	if metricRule {
-		if runtime.LastActive.IsZero() || runtime.State == nil || time.Since(runtime.LastActive) > model.AlertSampleMaxAge || time.Since(runtime.LastActive) < 0 {
+		if !runtime.Reporting || runtime.LastActive.IsZero() || runtime.State == nil || time.Since(runtime.LastActive) > model.AlertSampleMaxAge || time.Since(runtime.LastActive) < 0 {
 			alertsStore[alert.ID][server.ID] = nil
 			return
 		}
@@ -324,7 +510,15 @@ func checkStatusForServer(alert *model.AlertRule, server *model.Server) {
 		}
 		alertsLastMetricSeq[alert.ID][server.ID] = runtime.ReportSequence
 	}
-	point, known := alert.SnapshotStatusWithRuntime(AlertsCycleTransferStatsStore[alert.ID], server, runtime, DB)
+	// 评估周期流量规则会改写统计里的 map，而这里和读取方都只持有 AlertsLock 的读锁，
+	// 必须另外互斥（见 cycleTransferStatsMu）。
+	// 解锁必须用 defer：本函数开头会 recover 评估过程中的 panic，不用 defer 的话
+	// 一次 panic 就让这把锁永远不释放，之后所有规则评估和 /service 接口全部卡死。
+	point, known := func() ([]bool, bool) {
+		cycleTransferStatsMu.Lock()
+		defer cycleTransferStatsMu.Unlock()
+		return alert.SnapshotStatusWithRuntime(AlertsCycleTransferStatsStore[alert.ID], server, runtime, DB)
+	}()
 	if !known {
 		alertsStore[alert.ID][server.ID] = nil
 		return
@@ -349,29 +543,25 @@ func checkStatusForServer(alert *model.AlertRule, server *model.Server) {
 	if !known {
 		return
 	}
-	// 保存当前服务器状态信息
-	curServer := model.Server{}
-	copier.Copy(&curServer, server)
-
 	// 本次未通过检查
 	if !passed {
 		newIncident := alertsPrevState[alert.ID][server.ID] != _RuleCheckFail
 		if newIncident {
 			alertsPrevState[alert.ID][server.ID] = _RuleCheckFail
-			message := fmt.Sprintf("[%s] %s(%s) %s", Localizer.T("Incident"),
-				server.Name, IPDesensitize(server.GeoIP.IP.Join()), alert.Name)
-			startAlertDelivery(alert, &curServer, message, NotificationMuteLabel.ServerIncident(server.ID, alert.ID), alertDeliveryIncident)
+			curServer := NotificationServer(server, runtime)
+			message := FormatAlertNotification(false, curServer, alert.Name)
+			startAlertDelivery(alert, curServer, message, NotificationMuteLabel.ServerIncident(server.ID, alert.ID), alertDeliveryIncident)
 		}
 		if shouldRunAlertFailTasks(alert.TriggerMode, newIncident) {
-			go CronShared.SendTriggerTasks(alert.FailTriggerTasks, curServer.ID, alert.UserID)
+			go CronShared.SendTriggerTasks(alert.FailTriggerTasks, server.ID, alert.UserID)
 		}
 	} else {
 		// 本次通过检查但上一次的状态为失败，则发送恢复通知
 		if alertsPrevState[alert.ID][server.ID] == _RuleCheckFail {
-			message := fmt.Sprintf("[%s] %s(%s) %s", Localizer.T("Resolved"),
-				server.Name, IPDesensitize(server.GeoIP.IP.Join()), alert.Name)
+			curServer := NotificationServer(server, runtime)
+			message := FormatAlertNotification(true, curServer, alert.Name)
 			go CronShared.SendTriggerTasks(alert.RecoverTriggerTasks, curServer.ID, alert.UserID)
-			startAlertDelivery(alert, &curServer, message, NotificationMuteLabel.ServerIncidentResolved(server.ID, alert.ID), alertDeliveryRecovery)
+			startAlertDelivery(alert, curServer, message, NotificationMuteLabel.ServerIncidentResolved(server.ID, alert.ID), alertDeliveryRecovery)
 		}
 		alertsPrevState[alert.ID][server.ID] = _RuleCheckPass
 	}

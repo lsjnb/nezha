@@ -30,11 +30,19 @@
 //	server.get            nezha:server:read
 //	server.exec           nezha:server:exec
 //	fs.list               nezha:server:read
-//	fs.read               nezha:server:read
+//	fs.read               nezha:server:read+write
 //	fs.write              nezha:server:write
 //	fs.delete             nezha:server:delete
-//	fs.download_url       nezha:server:read
+//	fs.download_url       nezha:server:read+write
 //	fs.upload_url         nezha:server:write
+//
+// # Additional restrictions
+//
+// File downloads recheck both scopes when the link is redeemed.
+// Changing a server's DDNS settings or sending configuration to an agent
+// with DDNS enabled also requires nezha:ddns:write.
+// A token restricted by server_ids cannot create, edit or delete notification
+// channels, notification groups or DDNS profiles, including for administrators.
 //
 // # REST endpoints (PAT required scope)
 //
@@ -45,6 +53,8 @@
 //	POST   /api/v1/batch-delete/server               nezha:inventory:delete
 //	POST   /api/v1/batch-move/server                 nezha:server:write
 //	POST   /api/v1/force-update/server               nezha:server:write
+//	POST   /api/v1/force-update/dashboard            nezha:server:write
+//	GET    /api/v1/force-update/dashboard/{id}       nezha:server:write
 //	POST   /api/v1/server-group                      nezha:server:write
 //	PATCH  /api/v1/server-group/{id}                 nezha:server:write
 //	POST   /api/v1/batch-delete/server-group         nezha:inventory:delete
@@ -111,6 +121,10 @@
 //	POST   /api/v1/online-user/batch-block           nezha:admin:*
 //	PATCH  /api/v1/setting                           nezha:admin:*
 //	POST   /api/v1/maintenance                       nezha:admin:*
+//	GET    /api/v1/database/usage                    nezha:admin:*
+//	POST   /api/v1/database/history-cleanup          nezha:admin:*
+//	POST   /api/v1/database/compact                  nezha:admin:*
+//	PUT    /api/v1/database/history-retention        nezha:admin:*
 //
 // # Endpoints permanently forbidden to PAT
 //
@@ -125,4 +139,22 @@
 //	GET    /api/v1/api-tokens
 //	POST   /api/v1/api-tokens
 //	DELETE /api/v1/api-tokens/{id}
+//
+// Backups hold every credential of the dashboard; the backup endpoints are
+// likewise refused to PAT and additionally require an administrator:
+//
+//	GET    /api/v1/backup
+//	POST   /api/v1/backup
+//	GET    /api/v1/backup/config
+//	PATCH  /api/v1/backup/config
+//	POST   /api/v1/backup/config/test
+//	POST   /api/v1/backup/password
+//	PATCH  /api/v1/backup/password
+//	POST   /api/v1/backup/password/reset
+//	GET    /api/v1/backup/{name}/download
+//	POST   /api/v1/batch-delete/backup
+//	POST   /api/v1/backup/restore/prepare
+//	POST   /api/v1/backup/restore/apply
+//	DELETE /api/v1/backup/restore/{token}
+//	GET    /api/v1/backup/restore/status
 package controller

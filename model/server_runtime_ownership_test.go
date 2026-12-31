@@ -59,7 +59,9 @@ func TestServerRuntimeOwnership_oldLeaseMutatesCanonicalAfterReplacement(t *test
 	require.Equal(t, time.Unix(7, 0), snapshot.LastActive)
 	require.False(t, old.ClearStateStreamIfCurrent(lease))
 	require.True(t, newServer.ClearStateStreamIfCurrent(lease))
-	require.True(t, newServer.RuntimeSnapshot().LastActive.IsZero())
+	snapshot = newServer.RuntimeSnapshot()
+	require.False(t, snapshot.Reporting)
+	require.Equal(t, time.Unix(7, 0), snapshot.LastActive)
 }
 
 func TestServerRuntimeOwnership_leaseMutatesCanonicalWithoutReceiver(t *testing.T) {
@@ -270,6 +272,153 @@ func TestServerRuntimeOwnership_hostReportClassifiesLowerAndEqualWithoutRestart(
 	require.Equal(t, uint64(12), snapshot.PrevTransferInSnapshot)
 }
 
+func TestServerRuntimeOwnership_hostReportRecoversFuturePoisonedBootTime(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	futureBoot := uint64(now.Add(8 * time.Hour).Unix())
+	realBoot := uint64(now.Add(-1 * time.Hour).Unix())
+
+	server := &Server{Common: Common{ID: 61}, UUID: "server-61"}
+	InitServer(server)
+	require.True(t, server.SetHost(&Host{BootTime: futureBoot, Version: "1.0.0"}))
+	lease := server.AttachStateStream(runtimeOwnershipStream{})
+	require.True(t, lease.UpdateState(&HostState{Uptime: 3600, NetInTransfer: 120, NetOutTransfer: 80}, now.Add(-10*time.Second)))
+	require.True(t, server.SetTransferSnapshots(100, 50))
+	persistCalls := 0
+	persist := func(Transfer) error { persistCalls++; return nil }
+
+	result, err := server.RuntimeHandle().ApplyHostReport(&Host{BootTime: realBoot, Version: "2.0.0"}, now, persist)
+	require.NoError(t, err)
+	require.True(t, result.Applied)
+	require.True(t, result.ClockAdjusted)
+	require.True(t, result.HostChanged)
+	require.False(t, result.Restart)
+	require.False(t, result.Stale)
+	require.Zero(t, persistCalls)
+
+	snapshot := server.RuntimeSnapshot()
+	require.Equal(t, realBoot, snapshot.Host.BootTime)
+	require.Equal(t, "2.0.0", snapshot.Host.Version)
+	require.Equal(t, uint64(100), snapshot.PrevTransferInSnapshot)
+	require.Equal(t, uint64(50), snapshot.PrevTransferOutSnapshot)
+	require.Equal(t, uint64(3600), snapshot.State.Uptime)
+}
+
+func TestServerRuntimeOwnership_hostReportConfirmsConsecutiveLowerBootTime(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	initialBoot := uint64(now.Add(-10 * time.Minute).Unix())
+	adjustedBoot := uint64(now.Add(-8 * time.Hour).Unix())
+
+	server := &Server{Common: Common{ID: 62}, UUID: "server-62"}
+	InitServer(server)
+	require.True(t, server.SetHost(&Host{BootTime: initialBoot, Version: "1.0.0"}))
+	lease := server.AttachStateStream(runtimeOwnershipStream{})
+	require.True(t, lease.UpdateState(&HostState{Uptime: 600, NetInTransfer: 90, NetOutTransfer: 45}, now.Add(-5*time.Second)))
+	require.True(t, server.SetTransferSnapshots(30, 15))
+	persistCalls := 0
+	persist := func(Transfer) error { persistCalls++; return nil }
+	handle := server.RuntimeHandle()
+
+	first, err := handle.ApplyHostReport(&Host{BootTime: adjustedBoot, Version: "2.0.0"}, now, persist)
+	require.NoError(t, err)
+	require.True(t, first.Stale)
+	require.False(t, first.Applied)
+	require.Equal(t, "1.0.0", server.RuntimeSnapshot().Host.Version)
+
+	second, err := handle.ApplyHostReport(&Host{BootTime: adjustedBoot + 1, Version: "2.0.0"}, now.Add(time.Minute), persist)
+	require.NoError(t, err)
+	require.True(t, second.Applied)
+	require.True(t, second.ClockAdjusted)
+	require.True(t, second.HostChanged)
+	require.False(t, second.Restart)
+	require.False(t, second.Stale)
+	require.Zero(t, persistCalls)
+
+	snapshot := server.RuntimeSnapshot()
+	require.Equal(t, adjustedBoot+1, snapshot.Host.BootTime)
+	require.Equal(t, "2.0.0", snapshot.Host.Version)
+	require.Equal(t, uint64(30), snapshot.PrevTransferInSnapshot)
+	require.Equal(t, uint64(15), snapshot.PrevTransferOutSnapshot)
+}
+
+func TestServerRuntimeOwnership_hostReportClearsPendingLowerBootTimeOnEqual(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	initialBoot := uint64(now.Add(-10 * time.Minute).Unix())
+	staleBoot := uint64(now.Add(-20 * time.Minute).Unix())
+
+	server := &Server{Common: Common{ID: 63}, UUID: "server-63"}
+	InitServer(server)
+	require.True(t, server.SetHost(&Host{BootTime: initialBoot, Version: "1.0.0"}))
+	handle := server.RuntimeHandle()
+
+	first, err := handle.ApplyHostReport(&Host{BootTime: staleBoot, Version: "old"}, now, nil)
+	require.NoError(t, err)
+	require.True(t, first.Stale)
+
+	equal, err := handle.ApplyHostReport(&Host{BootTime: initialBoot, Version: "1.0.0"}, now.Add(time.Second), nil)
+	require.NoError(t, err)
+	require.True(t, equal.Equal)
+
+	secondStale, err := handle.ApplyHostReport(&Host{BootTime: staleBoot, Version: "old"}, now.Add(2*time.Second), nil)
+	require.NoError(t, err)
+	require.True(t, secondStale.Stale)
+	require.Equal(t, initialBoot, server.RuntimeSnapshot().Host.BootTime)
+}
+
+func TestServerRuntimeOwnership_hostReportAdjustsForwardClockStepWithoutRestart(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	skewedPastBoot := uint64(now.Add(-8*time.Hour - 10*time.Minute).Unix())
+	correctedBoot := uint64(now.Add(-10 * time.Minute).Unix())
+
+	server := &Server{Common: Common{ID: 64}, UUID: "server-64"}
+	InitServer(server)
+	require.True(t, server.SetHost(&Host{BootTime: skewedPastBoot, Version: "1.0.0"}))
+	lease := server.AttachStateStream(runtimeOwnershipStream{})
+	require.True(t, lease.UpdateState(&HostState{Uptime: 600, NetInTransfer: 200, NetOutTransfer: 100}, now.Add(-5*time.Second)))
+	require.True(t, server.SetTransferSnapshots(80, 40))
+	persistCalls := 0
+	persist := func(Transfer) error { persistCalls++; return nil }
+
+	result, err := server.RuntimeHandle().ApplyHostReport(&Host{BootTime: correctedBoot, Version: "1.0.0"}, now, persist)
+	require.NoError(t, err)
+	require.True(t, result.Applied)
+	require.True(t, result.ClockAdjusted)
+	require.True(t, result.HostChanged)
+	require.False(t, result.Restart)
+	require.Zero(t, persistCalls)
+
+	snapshot := server.RuntimeSnapshot()
+	require.Equal(t, correctedBoot, snapshot.Host.BootTime)
+	require.Equal(t, uint64(80), snapshot.PrevTransferInSnapshot)
+	require.Equal(t, uint64(40), snapshot.PrevTransferOutSnapshot)
+}
+
+func TestServerRuntimeOwnership_hostReportRealRebootStillTriggersRestart(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	oldBoot := uint64(now.Add(-1 * time.Hour).Unix())
+	newBoot := uint64(now.Add(-5 * time.Second).Unix())
+
+	server := &Server{Common: Common{ID: 65}, UUID: "server-65"}
+	InitServer(server)
+	require.True(t, server.SetHost(&Host{BootTime: oldBoot, Version: "1.0.0"}))
+	lease := server.AttachStateStream(runtimeOwnershipStream{})
+	// Stored boot time matches lastActive - Uptime, so a jump to a newer boot time is a genuine reboot.
+	require.True(t, lease.UpdateState(&HostState{Uptime: 3595, NetInTransfer: 200, NetOutTransfer: 100}, now.Add(-5*time.Second)))
+	require.True(t, server.SetTransferSnapshots(80, 40))
+	persistCalls := 0
+	persist := func(Transfer) error { persistCalls++; return nil }
+
+	result, err := server.RuntimeHandle().ApplyHostReport(&Host{BootTime: newBoot, Version: "1.0.0"}, now, persist)
+	require.NoError(t, err)
+	require.True(t, result.Applied)
+	require.True(t, result.Restart)
+	require.False(t, result.ClockAdjusted)
+	require.Equal(t, 1, persistCalls)
+	require.Equal(t, uint64(120), result.Transfer.In)
+	require.Equal(t, uint64(60), result.Transfer.Out)
+	require.Equal(t, newBoot, server.RuntimeSnapshot().Host.BootTime)
+	require.Zero(t, server.RuntimeSnapshot().PrevTransferInSnapshot)
+}
+
 func TestServerRuntimeOwnership_hostReportReturnsLatestCanonicalIdentity(t *testing.T) {
 	// Given
 	old := &Server{Common: Common{ID: 11}, UUID: "old"}
@@ -366,4 +515,270 @@ func TestServerRuntimeOwnership_failedRestartAllowsHourlyRecordThenRetry(t *test
 	require.Equal(t, 1, records)
 	require.Equal(t, uint64(0), result.Transfer.In)
 	require.Equal(t, uint64(0), result.Transfer.Out)
+}
+
+func TestStateStreamDisconnectSideEffectSerializesReplacement(t *testing.T) {
+	server := &Server{}
+	old := server.AttachStateStream(runtimeOwnershipStream{})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	cleared := make(chan bool, 1)
+	go func() { cleared <- old.ClearWithSideEffect(func() { close(entered); <-release }) }()
+	<-entered
+	attached := make(chan StateStreamLease, 1)
+	go func() { attached <- server.AttachStateStream(runtimeOwnershipStream{}) }()
+	select {
+	case <-attached:
+		close(release)
+		t.Fatal("replacement attached before disconnect persistence finished")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	require.True(t, <-cleared)
+	next := <-attached
+	require.True(t, next.UpdateState(&HostState{}, time.Now()))
+	called := false
+	require.False(t, old.ClearWithSideEffect(func() { called = true }))
+	require.False(t, called)
+	require.False(t, old.UpdateStateWithSideEffect(&HostState{}, time.Now(), func() error { called = true; return nil }))
+	require.False(t, called)
+}
+
+// RuntimeSnapshot serves every server list and the alert loop. It must not wait
+// for a state report's side effect (online history, database), nor for a
+// replacement stream that does.
+func TestStateStreamSideEffectDoesNotBlockRuntimeSnapshot(t *testing.T) {
+	busy, idle := &Server{}, &Server{}
+	InitServer(busy)
+	InitServer(idle)
+	lease := busy.AttachStateStream(runtimeOwnershipStream{})
+	require.True(t, lease.UpdateState(&HostState{Uptime: 1}, time.Unix(1, 0)))
+	previous := busy.RuntimeSnapshot().ReportSequence
+
+	writing, release := make(chan struct{}), make(chan struct{})
+	reported := make(chan bool, 1)
+	go func() {
+		reported <- lease.UpdateStateWithSideEffect(&HostState{Uptime: 2}, time.Unix(2, 0), func() error {
+			close(writing)
+			<-release
+			return nil
+		})
+	}()
+	<-writing
+	attached := make(chan StateStreamLease, 1)
+	go func() { attached <- busy.AttachStateStream(runtimeOwnershipStream{}) }()
+	time.Sleep(20 * time.Millisecond)
+
+	snapshots := make(chan RuntimeSnapshot, 1)
+	go func() {
+		idle.RuntimeSnapshot()
+		snapshots <- busy.RuntimeSnapshot()
+	}()
+	select {
+	case snapshot := <-snapshots:
+		// The report is visible as a whole: its state with its own sequence.
+		require.Equal(t, uint64(2), snapshot.State.Uptime)
+		require.Equal(t, time.Unix(2, 0), snapshot.LastActive)
+		require.Greater(t, snapshot.ReportSequence, previous)
+	case <-time.After(5 * time.Second):
+		t.Error("RuntimeSnapshot waited for a state report's side effect")
+	}
+	select {
+	case <-attached:
+		t.Error("replacement attached before the report's side effect finished")
+	default:
+	}
+	close(release)
+	require.True(t, <-reported)
+	next := <-attached
+	require.False(t, lease.UpdateState(&HostState{}, time.Now()))
+	require.True(t, next.UpdateState(&HostState{}, time.Now()))
+}
+
+func TestServerRuntimeOwnership_revokedLeaseCannotMutateRuntime(t *testing.T) {
+	server := &Server{}
+	InitServer(server)
+	lease := server.AttachStateStream(runtimeOwnershipStream{})
+	require.True(t, lease.UpdateState(&HostState{Uptime: 1}, time.Unix(1, 0)))
+
+	server.RevokeStateStream()
+
+	require.False(t, lease.UpdateState(&HostState{Uptime: 2}, time.Unix(2, 0)))
+	require.False(t, lease.Clear())
+	snapshot := server.RuntimeSnapshot()
+	require.Equal(t, uint64(1), snapshot.State.Uptime)
+	require.False(t, snapshot.Reporting)
+	require.Equal(t, time.Unix(1, 0), snapshot.LastActive)
+
+	replacement := server.AttachStateStream(runtimeOwnershipStream{})
+	require.True(t, replacement.UpdateState(&HostState{Uptime: 3}, time.Unix(3, 0)))
+}
+
+func TestServerRuntimeOwnership_endedStreamKeepsLastActive(t *testing.T) {
+	for name, end := range map[string]func(*Server, StateStreamLease){
+		"disconnect": func(_ *Server, lease StateStreamLease) { require.True(t, lease.Clear()) },
+		"revoke":     func(server *Server, _ StateStreamLease) { server.RevokeStateStream() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := &Server{}
+			InitServer(server)
+			lease := server.AttachStateStream(runtimeOwnershipStream{})
+			require.True(t, lease.UpdateState(&HostState{Uptime: 1}, time.Unix(1, 0)))
+			require.True(t, server.RuntimeSnapshot().Reporting)
+
+			end(server, lease)
+
+			snapshot := server.RuntimeSnapshot()
+			require.False(t, snapshot.Reporting)
+			require.Equal(t, time.Unix(1, 0), snapshot.LastActive)
+			require.Equal(t, time.Unix(1, 0), server.LastActive)
+
+			// A reconnecting stream is not live before its first report, even
+			// though the retained LastActive may still look fresh.
+			next := server.AttachStateStream(runtimeOwnershipStream{})
+			snapshot = server.RuntimeSnapshot()
+			require.False(t, snapshot.Reporting)
+			require.Equal(t, time.Unix(1, 0), snapshot.LastActive)
+
+			require.True(t, next.UpdateState(&HostState{Uptime: 2}, time.Unix(2, 0)))
+			snapshot = server.RuntimeSnapshot()
+			require.True(t, snapshot.Reporting)
+			require.Equal(t, time.Unix(2, 0), snapshot.LastActive)
+		})
+	}
+}
+
+func TestServerRuntimeOwnership_replacementStreamKeepsReporting(t *testing.T) {
+	server := &Server{}
+	InitServer(server)
+	lease := server.AttachStateStream(runtimeOwnershipStream{})
+	require.True(t, lease.UpdateState(&HostState{Uptime: 1}, time.Unix(1, 0)))
+
+	// A stream replacing a live one (the old one never ended) keeps the
+	// current report live until the new stream reports, as before.
+	server.AttachStateStream(runtimeOwnershipStream{})
+	require.True(t, server.RuntimeSnapshot().Reporting)
+	require.False(t, lease.Clear())
+	require.True(t, server.RuntimeSnapshot().Reporting)
+}
+
+func TestServerRuntimeOwnership_agentRestartStopsReporting(t *testing.T) {
+	server := &Server{}
+	InitServer(server)
+	handle := server.RuntimeHandle()
+	_, err := handle.ApplyHostReport(&Host{BootTime: 1}, time.Unix(1, 0), nil)
+	require.NoError(t, err)
+	lease := server.AttachStateStream(runtimeOwnershipStream{})
+	require.True(t, lease.UpdateState(&HostState{Uptime: 1}, time.Unix(1, 0)))
+
+	_, err = handle.ApplyHostReport(&Host{BootTime: 2}, time.Unix(2, 0), nil)
+	require.NoError(t, err)
+	require.False(t, server.RuntimeSnapshot().Reporting)
+}
+
+func TestForwardStepAfterStateWithCachedBootTime(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	correctedBoot := now.Add(-10 * time.Minute)
+	oldBoot := correctedBoot.Add(-8 * time.Hour)
+	server := &Server{Common: Common{ID: 1}}
+	InitServer(server)
+	require.True(t, server.SetHost(&Host{BootTime: uint64(oldBoot.Unix())}))
+	lease := server.AttachStateStream(runtimeOwnershipStream{})
+	// The periodic State uses cachedBootTime until the following Host refresh.
+	active := now.Add(-time.Second)
+	require.True(t, lease.UpdateState(&HostState{Uptime: uint64(active.Sub(oldBoot).Seconds()), NetInTransfer: 200, NetOutTransfer: 100}, active))
+	require.True(t, server.SetTransferSnapshots(80, 40))
+	var persisted int
+	host := &Host{BootTime: uint64(correctedBoot.Unix())}
+	result, err := server.RuntimeHandle().ApplyHostReport(host, now, func(Transfer) error { persisted++; return nil })
+	require.NoError(t, err)
+	require.False(t, result.Restart)
+	require.True(t, result.ClockAdjusted)
+	require.Zero(t, persisted)
+	require.True(t, lease.UpdateState(&HostState{Uptime: 601, NetInTransfer: 205, NetOutTransfer: 105}, now.Add(time.Second)))
+	snapshot := server.RuntimeSnapshot()
+	require.Equal(t, host.BootTime, snapshot.Host.BootTime)
+	require.Equal(t, uint64(80), snapshot.PrevTransferInSnapshot)
+	require.Equal(t, uint64(40), snapshot.PrevTransferOutSnapshot)
+}
+
+func TestBackwardClockCandidateNeedsConsistentReports(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		delay         time.Duration
+		reconnect     bool
+		reportCurrent bool
+		wantAdjusted  bool
+	}{
+		{name: "same stream with corrected uptime", delay: 10 * time.Minute, wantAdjusted: true},
+		{name: "same stream contradicts older host", delay: 10 * time.Minute, reportCurrent: true},
+		{name: "new connection", delay: time.Minute, reconnect: true},
+		{name: "last valid instant", delay: 15 * time.Minute, wantAdjusted: true},
+		{name: "just expired", delay: 15*time.Minute + time.Nanosecond},
+		{name: "expired candidate", delay: time.Hour},
+		{name: "out of order", delay: -time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(1700000000, 0)
+			server := &Server{Common: Common{ID: 1}}
+			InitServer(server)
+			current := &Host{BootTime: uint64(now.Add(-time.Hour).Unix()), Version: "current"}
+			earlier := &Host{BootTime: uint64(now.Add(-24 * time.Hour).Unix()), Version: "previous"}
+			require.True(t, server.SetHost(current))
+			lease := server.AttachStateStream(runtimeOwnershipStream{})
+			first, err := server.RuntimeHandle().ApplyHostReport(earlier, now, nil)
+			require.NoError(t, err)
+			require.True(t, first.Stale)
+			if tc.reconnect {
+				require.True(t, lease.Clear())
+				lease = server.AttachStateStream(runtimeOwnershipStream{})
+			}
+			at := now.Add(tc.delay)
+			boot := earlier.BootTime
+			if tc.reportCurrent {
+				boot = current.BootTime
+			}
+			require.True(t, lease.UpdateState(&HostState{Uptime: uint64(at.Unix()) - boot}, at))
+			result, err := server.RuntimeHandle().ApplyHostReport(earlier, at, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantAdjusted, result.ClockAdjusted)
+			require.Equal(t, !tc.wantAdjusted, result.Stale)
+			want := current
+			if tc.wantAdjusted {
+				want = earlier
+			}
+			require.Equal(t, want, server.RuntimeSnapshot().Host)
+		})
+	}
+}
+
+func TestForwardClockAdjustmentRequiresLiveStateBeforeCutoff(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	for _, tc := range []struct {
+		name       string
+		age        time.Duration
+		uptime     uint64
+		disconnect bool
+		adjusted   bool
+	}{
+		{name: "boot at tolerance", age: 30 * time.Second, uptime: 3600},
+		{name: "boot before tolerance", age: 31 * time.Second, uptime: 3600, adjusted: true},
+		{name: "missing uptime", age: time.Minute},
+		{name: "previous connection", age: time.Minute, uptime: 3600, disconnect: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := &Server{Common: Common{ID: 1}}
+			InitServer(server)
+			require.True(t, server.SetHost(&Host{BootTime: uint64(now.Add(-time.Hour).Unix())}))
+			lease := server.AttachStateStream(runtimeOwnershipStream{})
+			require.True(t, lease.UpdateState(&HostState{Uptime: tc.uptime}, now))
+			if tc.disconnect {
+				require.True(t, lease.Clear())
+			}
+			result, err := server.RuntimeHandle().ApplyHostReport(&Host{BootTime: uint64(now.Add(-tc.age).Unix())}, now, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.adjusted, result.ClockAdjusted)
+			require.Equal(t, !tc.adjusted, result.Restart)
+		})
+	}
 }

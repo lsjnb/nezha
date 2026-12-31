@@ -3,6 +3,7 @@ package model
 import (
 	"fmt"
 	"log"
+	"math"
 
 	"github.com/gin-gonic/gin"
 	"github.com/goccy/go-json"
@@ -37,6 +38,10 @@ const (
 	TaskTypeFsWrite
 	TaskTypeFsDelete
 	TaskTypeFsTransfer
+	// TaskTypeUpgradeFromDashboard: the agent installs a release archive that
+	// the dashboard streams to it, see AgentUpdateTask. Agents that predate the
+	// type ignore it without replying.
+	TaskTypeUpgradeFromDashboard
 )
 
 // IsServiceMonitorType reports whether t is a passive service probe. Service
@@ -52,6 +57,12 @@ func IsServiceMonitorType(t uint64) bool {
 	}
 }
 
+// IsPingMonitorType reports whether t is a network-latency probe (ICMP or TCP
+// ping). Only these types belong in a server's network latency chart.
+func IsPingMonitorType(t uint64) bool {
+	return t == TaskTypeICMPPing || t == TaskTypeTCPPing
+}
+
 // ValidateServiceMonitorType returns an actionable error at API, model, and
 // scheduler boundaries. Keeping the check in model avoids a future caller
 // accidentally turning a monitor-only capability into Agent command/config
@@ -59,6 +70,21 @@ func IsServiceMonitorType(t uint64) bool {
 func ValidateServiceMonitorType(t uint64) error {
 	if !IsServiceMonitorType(t) {
 		return fmt.Errorf("invalid service monitor type %d: allowed types are 1 (HTTP GET), 2 (ICMP ping), and 3 (TCP ping)", t)
+	}
+	return nil
+}
+
+// MaxServiceTargetBytes bounds Service.Target. The target becomes pb.Task.Data
+// and gRPC encodes a separate copy of it for every covered Agent at every tick;
+// a copy stays allocated until that Agent has taken it. Without a bound one
+// stored monitor costs (Agents x target size) bytes per tick.
+const MaxServiceTargetBytes = 4096
+
+// ValidateServiceTarget is checked wherever a Service is persisted, scheduled,
+// or dispatched, like ValidateServiceMonitorType.
+func ValidateServiceTarget(target string) error {
+	if len(target) > MaxServiceTargetBytes {
+		return fmt.Errorf("service target exceeds %d bytes", MaxServiceTargetBytes)
 	}
 	return nil
 }
@@ -229,15 +255,16 @@ const (
 
 type Service struct {
 	Common
-	Name                string `json:"name"`
-	Type                uint8  `json:"type"`
-	Target              string `json:"target"`
-	SkipServersRaw      string `json:"-"`
-	Duration            uint64 `json:"duration"`
-	DisplayIndex        int    `json:"display_index"` // 展示排序，越大越靠前
-	Notify              bool   `json:"notify,omitempty"`
-	NotificationGroupID uint64 `json:"notification_group_id"` // 当前服务监控所属的通知组 ID
-	Cover               uint8  `json:"cover"`
+	Name                string   `json:"name"`
+	Type                uint8    `json:"type"`
+	Target              string   `json:"target"`
+	ServerGroupIDs      []uint64 `gorm:"serializer:json" json:"server_group_ids,omitempty"`
+	SkipServersRaw      string   `json:"-"`
+	Duration            uint64   `json:"duration"`
+	DisplayIndex        int      `json:"display_index"` // 展示排序，越大越靠前
+	Notify              bool     `json:"notify,omitempty"`
+	NotificationGroupID uint64   `json:"notification_group_id"` // 当前服务监控所属的通知组 ID
+	Cover               uint8    `json:"cover"`
 
 	EnableTriggerTask      bool   `gorm:"default: false" json:"enable_trigger_task,omitempty"`
 	HideForGuest           bool   `json:"hide_for_guest,omitempty"` // 对游客隐藏
@@ -289,6 +316,11 @@ func (m *Service) HasPermission(ctx *gin.Context) bool {
 	if tok == nil {
 		return true
 	}
+	if len(m.ServerGroupIDs) > 0 {
+		// Future group members cannot be bounded by a token's current server list.
+		wl, ok := tok.(APITokenWhitelistView)
+		return ok && len(wl.ServerIDs()) == 0
+	}
 	switch m.Cover {
 	case ServiceCoverAll:
 		return DenyListSafeForLimitedPAT(tok, m.GetUserID(), skipServersTrueIDs(m.SkipServers))
@@ -326,8 +358,32 @@ func (m *Service) CronSpec() string {
 	return fmt.Sprintf("@every %ds", m.Duration)
 }
 
+// MaxServiceDuration is the largest supported probe interval, in seconds.
+const MaxServiceDuration uint64 = 30 * 24 * 60 * 60
+
+// ValidateServiceLatency rejects thresholds that cannot be rendered as JSON.
+// Older go_json decoders converted out-of-range numbers to infinity.
+func ValidateServiceLatency(minLatency, maxLatency float32) error {
+	for _, latency := range [...]float32{minLatency, maxLatency} {
+		if math.IsNaN(float64(latency)) || math.IsInf(float64(latency), 0) {
+			return fmt.Errorf("service latency threshold must be a finite number")
+		}
+	}
+	return nil
+}
+
 func (m *Service) BeforeSave(tx *gorm.DB) error {
+	// Reject before persistence; a row that only fails cron registration can prevent restart.
+	if m.Duration > MaxServiceDuration {
+		return fmt.Errorf("service duration exceeds 30 days")
+	}
 	if err := ValidateServiceMonitorType(uint64(m.Type)); err != nil {
+		return err
+	}
+	if err := ValidateServiceLatency(m.MinLatency, m.MaxLatency); err != nil {
+		return err
+	}
+	if err := ValidateServiceTarget(m.Target); err != nil {
 		return err
 	}
 	if data, err := json.Marshal(m.SkipServers); err != nil {
@@ -354,6 +410,8 @@ func (m *Service) AfterFind(tx *gorm.DB) error {
 		log.Println("NEZHA>> Service.AfterFind:", err)
 		return nil
 	}
+	// 收敛历史上落库的 false 条目（GHSA-8fgr-wx8p-v6q7），见 reference_set.go。
+	m.SkipServers = EnabledIDSet(m.SkipServers)
 
 	// 加载触发任务列表
 	if err := json.Unmarshal([]byte(m.FailTriggerTasksRaw), &m.FailTriggerTasks); err != nil {
@@ -362,6 +420,9 @@ func (m *Service) AfterFind(tx *gorm.DB) error {
 	if err := json.Unmarshal([]byte(m.RecoverTriggerTasksRaw), &m.RecoverTriggerTasks); err != nil {
 		return err
 	}
+	// 重复 task ID 会让 SendTriggerTasks 重复触发同一个 cron。
+	m.FailTriggerTasks = UniqueIDs(m.FailTriggerTasks)
+	m.RecoverTriggerTasks = UniqueIDs(m.RecoverTriggerTasks)
 
 	return nil
 }

@@ -8,10 +8,12 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"time"
 	_ "time/tzdata"
 
@@ -23,6 +25,8 @@ import (
 	"github.com/lsjnb/nezha/cmd/dashboard/controller/waf"
 	"github.com/lsjnb/nezha/cmd/dashboard/rpc"
 	"github.com/lsjnb/nezha/model"
+	"github.com/lsjnb/nezha/pkg/backup"
+	"github.com/lsjnb/nezha/pkg/grpcx"
 	"github.com/lsjnb/nezha/pkg/idcodec"
 	"github.com/lsjnb/nezha/pkg/utils"
 	"github.com/lsjnb/nezha/proto"
@@ -70,6 +74,10 @@ func initSystem(bus chan<- *model.Service) error {
 		return err
 	}
 
+	if err := singleton.RegisterAutoHistoryCleanupCron(); err != nil {
+		return err
+	}
+
 	if _, err := singleton.CronShared.AddFunc("0 30 3 * * *", singleton.CleanMonitorHistory); err != nil {
 		return err
 	}
@@ -77,6 +85,30 @@ func initSystem(bus chan<- *model.Service) error {
 	if _, err := singleton.CronShared.AddFunc("0 0 * * * *", func() { singleton.RecordTransferHourlyUsage() }); err != nil {
 		return err
 	}
+
+	// 在线会话兜底清扫：状态流异常断开（失联）时由这里关闭进行中的会话
+	if _, err := singleton.CronShared.AddFunc("@every 30s", singleton.SweepOnlineSessions); err != nil {
+		return err
+	}
+
+	// 在线会话保留清理：超出后台设置的统计窗口后删除
+	if _, err := singleton.CronShared.AddFunc("0 30 4 * * *", singleton.PruneOnlineSessions); err != nil {
+		return err
+	}
+
+	// 服务器运行时快照：批量写入，并清理已删除服务器的残留快照
+	if _, err := singleton.CronShared.AddFunc("@every 30s", singleton.FlushServerSnapshots); err != nil {
+		return err
+	}
+	if _, err := singleton.CronShared.AddFunc("0 35 4 * * *", singleton.PruneServerSnapshots); err != nil {
+		return err
+	}
+
+	// WAF 记录保留清理：封禁到期后删除，否则每个来源地址的失败记录会永久保留
+	if _, err := singleton.CronShared.AddFunc("@every 1h", singleton.PruneExpiredWAFBlocks); err != nil {
+		return err
+	}
+	singleton.PruneExpiredWAFBlocks()
 
 	if err := singleton.StartJWTSessionGC(); err != nil {
 		return err
@@ -97,8 +129,8 @@ func initIDCodec() error {
 // @contact.url    http://nezhahq.github.io
 // @contact.email  hi@nai.ba
 
-// @license.name  Apache 2.0
-// @license.url   http://www.apache.org/licenses/LICENSE-2.0.html
+// @license.name  WTFPL
+// @license.url   https://github.com/nezhahq/nezha/blob/master/LICENSE
 
 // @host      localhost:8008
 // @BasePath  /api/v1
@@ -127,6 +159,14 @@ func main() {
 		os.Exit(0)
 	}
 
+	// A restore staged from the dashboard is swapped in before the config
+	// and the database are opened; a restore whose start never completed is
+	// rolled back here.
+	restoreBoot, err := backup.BootRestore(dashboardCliParam.ConfigFile, dashboardCliParam.DatabaseLocation)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	serviceSentinelDispatchBus := make(chan *model.Service)
 	if err := utils.FirstError(singleton.InitFrontendTemplates,
 		func() error { return singleton.InitConfigFromPath(dashboardCliParam.ConfigFile) },
@@ -140,17 +180,51 @@ func main() {
 			return nil
 		},
 		func() error { return singleton.InitDBFromPath(dashboardCliParam.DatabaseLocation) },
+		// A compaction requested by a history cleanup runs before anything
+		// else uses the database or anything serves.
+		func() error { singleton.RunPendingVacuum(); return nil },
 		singleton.InitTSDB,
-		func() error { return initSystem(serviceSentinelDispatchBus) }); err != nil {
-		log.Fatal(err)
+		func() error { return initSystem(serviceSentinelDispatchBus) },
+		func() error {
+			return singleton.InitBackup(dashboardCliParam.ConfigFile, dashboardCliParam.DatabaseLocation)
+		}); err != nil {
+		// Put the previous data back so that the next start (by the
+		// supervisor) runs with it; the failure is shown after login.
+		log.Fatal(finishRestoreStartup(restoreBoot, err))
+	}
+
+	// Applying a restore shuts the dashboard down gracefully and exits with
+	// a non-zero status, so that restart policies limited to failures
+	// (Restart=on-failure, restart: on-failure) start it again as well.
+	restartCtx, requestRestart := context.WithCancel(context.Background())
+	defer requestRestart()
+	var restartRequested atomic.Bool
+	singleton.RequestRestart = func() {
+		log.Println("NEZHA>> Restarting to apply a restore or compact the database")
+		restartRequested.Store(true)
+		requestRestart()
 	}
 
 	l, err := openDashboardListener("tcp", dashboardListenerAddress(singleton.Conf.ListenHost, singleton.Conf.ListenPort), dashboardHTTPListener)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal(finishRestoreStartup(restoreBoot, err))
 	}
 	receiptListener, err := openReceiptGateListener()
-	if err != nil {
+	var httpsListener net.Listener
+	var httpsCertificate *tls.Certificate
+	if err == nil {
+		httpsListener, httpsCertificate, err = openDashboardHTTPS(fmt.Sprintf("%s:%d", singleton.Conf.ListenHost, singleton.Conf.HTTPS.ListenPort),
+			singleton.Conf.HTTPS.ListenPort, singleton.Conf.HTTPS.TLSCertPath, singleton.Conf.HTTPS.TLSKeyPath)
+	}
+	// Database, configuration, listeners and certificate of a restored
+	// backup are in place: only now record the restore as successful. Any
+	// failure, including recording the commit, stops the dashboard.
+	if err = finishRestoreStartup(restoreBoot, err); err != nil {
+		for _, listener := range []net.Listener{l, receiptListener, httpsListener} {
+			if listener != nil {
+				_ = listener.Close()
+			}
+		}
 		log.Fatal(err)
 	}
 	if receiptListener != nil {
@@ -172,22 +246,26 @@ func main() {
 	wireNATDashboardCredentialGate()
 
 	muxHandler := newHTTPandGRPCMux(httpHandler, grpcHandler)
-	muxServerHTTP := &http.Server{
-		Handler:           muxHandler,
-		ReadHeaderTimeout: time.Second * 5,
-	}
+	muxServerHTTP := newDashboardHTTPServer(muxHandler)
+
 	muxServerHTTP.Protocols = new(http.Protocols)
 	muxServerHTTP.Protocols.SetHTTP1(true)
 	muxServerHTTP.Protocols.SetUnencryptedHTTP2(true)
 
 	var muxServerHTTPS *http.Server
-	if singleton.Conf.HTTPS.ListenPort != 0 {
+	if httpsListener != nil {
+		certificates := &dashboardCertificates{}
+		certificates.active.Store(httpsCertificate)
+		go certificates.watch(restartCtx, singleton.Conf.HTTPS.TLSCertPath, singleton.Conf.HTTPS.TLSKeyPath, 30*time.Second)
 		muxServerHTTPS = &http.Server{
+			ReadHeaderTimeout: dashboardReadHeaderTimeout,
+			MaxHeaderBytes:    dashboardMaxHeaderBytes,
+			HTTP2:             &http.HTTP2Config{WriteByteTimeout: dashboardHTTP2WriteByteTimeout, MaxReadFrameSize: dashboardHTTP2MaxReadFrameSize},
 			Addr:              fmt.Sprintf("%s:%d", singleton.Conf.ListenHost, singleton.Conf.HTTPS.ListenPort),
 			Handler:           muxHandler,
-			ReadHeaderTimeout: time.Second * 5,
 			TLSConfig: &tls.Config{
 				InsecureSkipVerify: singleton.Conf.HTTPS.InsecureTLS,
+				GetCertificate:     certificates.get,
 			},
 		}
 	}
@@ -195,11 +273,11 @@ func main() {
 	errChan := make(chan error, 2)
 	errHTTPS := errors.New("error from https server")
 
-	if err := graceful.Graceful(func() error {
-		log.Printf("sysctl>> Dashboard::START ON %s:%d", singleton.Conf.ListenHost, singleton.Conf.ListenPort)
-		if singleton.Conf.HTTPS.ListenPort != 0 {
+	if err := graceful.GracefulContext(restartCtx, func() error {
+		log.Printf("NEZHA>> Dashboard::START ON %s:%d", singleton.Conf.ListenHost, singleton.Conf.ListenPort)
+		if muxServerHTTPS != nil {
 			go func() {
-				errChan <- serveDashboardHTTPS(muxServerHTTPS, singleton.Conf.HTTPS.TLSCertPath, singleton.Conf.HTTPS.TLSKeyPath)
+				errChan <- serveDashboardHTTPS(muxServerHTTPS, httpsListener)
 			}()
 			log.Printf("sysctl>> Dashboard::START ON %s:%d", singleton.Conf.ListenHost, singleton.Conf.HTTPS.ListenPort)
 		}
@@ -211,6 +289,7 @@ func main() {
 		log.Println("sysctl>> Graceful::START")
 		rpc.CloseReceiptGate()
 		singleton.RecordTransferHourlyUsage()
+		singleton.ServerSnapshotShared.Flush(true)
 		singleton.CloseTSDB()
 		log.Println("sysctl>> Graceful::END")
 		var err error
@@ -227,6 +306,10 @@ func main() {
 	}
 
 	close(errChan)
+	if restartRequested.Load() {
+		log.Println("NEZHA>> Exiting so that the supervisor restarts the dashboard")
+		os.Exit(3)
+	}
 }
 
 // wireNATDashboardCredentialGate connects the NAT ingress to the real
@@ -255,7 +338,7 @@ func newHTTPandGRPCMux(httpHandler http.Handler, grpcHandler http.Handler) http.
 		}
 		if r.ProtoMajor == 2 && r.Header.Get("Content-Type") == "application/grpc" &&
 			strings.HasPrefix(r.URL.Path, "/"+proto.NezhaService_ServiceDesc.ServiceName) {
-			grpcHandler.ServeHTTP(w, r)
+			grpcx.ServeAbortable(grpcHandler, w, r)
 			return
 		}
 		httpHandler.ServeHTTP(w, r)

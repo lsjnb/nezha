@@ -19,6 +19,10 @@ import (
 )
 
 func setupMCPTest(t *testing.T) (func(), uint64) {
+	return setupMCPTestWithDatabase(t, ":memory:")
+}
+
+func setupMCPTestWithDatabase(t *testing.T, databasePath string) (func(), uint64) {
 	t.Helper()
 	originalDB := singleton.DB
 	originalServer := singleton.ServerShared
@@ -26,14 +30,14 @@ func setupMCPTest(t *testing.T) (func(), uint64) {
 	originalAuditSync := mcpAuditSync
 	originalLimiter := mcpRateLimiterShared
 	originalLocalizer := singleton.Localizer
-	originalPATRegistry := patConnectionRegistryShared
+	originalStreamRegistry := streamConnections
 	singleton.Localizer = i18n.NewLocalizer("en_US", "nezha", "translations", i18n.Translations)
 	mcpAuditSync = true
 	mcpRateLimiterShared = newMCPRateLimiter(1000, 10000)
 	// Fresh per test: the DB resets token IDs to 1 each run, so a stale
 	// revoke tombstone from a prior test would otherwise cancel a reused id.
-	patConnectionRegistryShared = newPATConnectionRegistry()
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	streamConnections = newConnectionRegistry()
+	db, err := gorm.Open(sqlite.Open(databasePath), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
@@ -66,7 +70,7 @@ func setupMCPTest(t *testing.T) (func(), uint64) {
 		singleton.Localizer = originalLocalizer
 		mcpAuditSync = originalAuditSync
 		mcpRateLimiterShared = originalLimiter
-		patConnectionRegistryShared = originalPATRegistry
+		streamConnections = originalStreamRegistry
 	}
 	return cleanup, user.ID
 }

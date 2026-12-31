@@ -71,32 +71,44 @@ fi
 if [ "$is_v1" = true ]; then
     echo "将使用 v1 面板安装脚本..."
     if [ "$USE_CN_MIRROR" = true ]; then
-        shell_url="https://github.geekery.cn/https://raw.githubusercontent.com/lsjnb/scripts/new-world/install.sh"
+        # AtomGit's raw web URLs refuse to serve .sh files; its API serves the
+        # default branch (main).
+        shell_url="https://api.atomgit.com/api/v5/repos/naiba/nezha-scripts/raw/install.sh"
     else
         shell_url="https://raw.githubusercontent.com/lsjnb/scripts/new-world/install.sh"
     fi
     file_name="nezha.sh"
 else
     echo "将使用 v0 面板安装脚本，脚本将会下载为nezha_v0.sh"
-    if [ "$USE_CN_MIRROR" = true ]; then
-        shell_url="https://github.geekery.cn/https://raw.githubusercontent.com/lsjnb/scripts/refs/heads/v0/install.sh"
-    else
-        shell_url="https://raw.githubusercontent.com/lsjnb/scripts/refs/heads/v0/install.sh"
-    fi
+    # The AtomGit mirror only carries the main branch, so the legacy v0
+    # script always comes from GitHub.
+    shell_url="https://raw.githubusercontent.com/nezhahq/scripts/refs/heads/v0/install.sh"
     file_name="nezha_v0.sh"
 fi
 
 
+# 下载到私有临时目录：/tmp 下的固定文件名可被其他本地用户预先创建
+# An explicit template: BSD mktemp (macOS) ignores TMPDIR without one.
+tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/nezha.XXXXXX")" || exit 1
+
+download_failed() {
+    echo "错误: 安装脚本下载失败，已中止"
+    rm -rf "$tmp_dir"
+    exit 1
+}
+
 if command -v wget >/dev/null 2>&1; then
-    wget -O "/tmp/nezha.sh" "$shell_url"
+    wget -O "$tmp_dir/nezha.sh" "$shell_url" || download_failed
 elif command -v curl >/dev/null 2>&1; then
-    curl -o "/tmp/nezha.sh" "$shell_url"
+    curl -f -o "$tmp_dir/nezha.sh" "$shell_url" || download_failed
 else
     echo "错误: 未找到 wget 或 curl，请安装其中任意一个后再试"
+    rm -rf "$tmp_dir"
     exit 1
 fi
 
-chmod +x "/tmp/nezha.sh"
-mv "/tmp/nezha.sh" "./$file_name"
+chmod +x "$tmp_dir/nezha.sh" || download_failed
+mv "$tmp_dir/nezha.sh" "./$file_name" || download_failed
+rm -rf "$tmp_dir"
 # 携带原参数运行新脚本
 exec ./"$file_name" "$@"

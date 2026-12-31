@@ -2,6 +2,8 @@ package controller
 
 import (
 	"errors"
+	"log"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -41,6 +43,12 @@ func listServer(c *gin.Context) ([]*model.Server, error) {
 	return ssl, nil
 }
 
+// Enabling a binding can write DNS records even without a domain override.
+func canWriteServerDDNS(c *gin.Context) bool {
+	tok := APITokenFromContext(c)
+	return tok == nil || tok.HasScope(model.ScopeDDNSWrite)
+}
+
 // Edit server
 // @Summary Edit server
 // @Security BearerAuth
@@ -63,17 +71,35 @@ func updateServer(c *gin.Context) (any, error) {
 	if err := c.ShouldBindJSON(&sf); err != nil {
 		return nil, err
 	}
+	// DDNSShared.CheckPermission 不去重；重复 ID 会让 UpdateDDNS 重复外呼
+	// （GHSA-8fgr-wx8p-v6q7）。必须在权限校验前规范化。
+	sf.DDNSProfiles = model.UniqueIDs(sf.DDNSProfiles)
+	overrideDomains, err := normalizeOverrideDDNSDomains(sf.OverrideDDNSDomains, sf.DDNSProfiles)
+	if err != nil {
+		return nil, err
+	}
+	sf.OverrideDDNSDomains = overrideDomains
 
-	if !singleton.DDNSShared.CheckPermission(c, slices.Values(sf.DDNSProfiles)) {
+	var s model.Server
+	// For members, unknown and foreign IDs share one response so server IDs
+	// cannot be enumerated across tenants. Administrators see every server.
+	if err := singleton.DB.First(&s, id).Error; err != nil {
+		if callerIsAdmin(c) {
+			return nil, singleton.Localizer.ErrorT("server id %d does not exist", id)
+		}
+		return nil, singleton.Localizer.ErrorT("permission denied")
+	}
+	if !s.HasPermission(c) || !serverRecordWritable(c, s.ID) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
 
-	var s model.Server
-	if err := singleton.DB.First(&s, id).Error; err != nil {
-		return nil, singleton.Localizer.ErrorT("server id %d does not exist", id)
-	}
-
-	if !s.HasPermission(c) {
+	writeDDNS := canWriteServerDDNS(c)
+	if !writeDDNS {
+		if s.EnableDDNS != sf.EnableDDNS || !slices.Equal(s.DDNSProfiles, sf.DDNSProfiles) ||
+			!maps.EqualFunc(s.OverrideDDNSDomains, sf.OverrideDDNSDomains, slices.Equal[[]string]) {
+			return nil, singleton.Localizer.ErrorT("permission denied")
+		}
+	} else if !singleton.DDNSShared.CheckPermission(c, slices.Values(sf.DDNSProfiles)) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
 
@@ -82,29 +108,41 @@ func updateServer(c *gin.Context) (any, error) {
 	s.Note = sf.Note
 	s.PublicNote = sf.PublicNote
 	s.HideForGuest = sf.HideForGuest
-	s.EnableDDNS = sf.EnableDDNS
-	s.DDNSProfiles = sf.DDNSProfiles
-	s.OverrideDDNSDomains = sf.OverrideDDNSDomains
+	columns := []string{"Name", "DisplayIndex", "Note", "PublicNote", "HideForGuest", "UpdatedAt"}
+	if writeDDNS {
+		columns = append(columns, "EnableDDNS", "DDNSProfilesRaw", "OverrideDDNSDomainsRaw")
+		s.EnableDDNS = sf.EnableDDNS
+		s.DDNSProfiles = sf.DDNSProfiles
+		s.OverrideDDNSDomains = sf.OverrideDDNSDomains
 
-	ddnsProfilesRaw, err := json.Marshal(s.DDNSProfiles)
-	if err != nil {
-		return nil, err
+		ddnsProfilesRaw, err := json.Marshal(s.DDNSProfiles)
+		if err != nil {
+			return nil, err
+		}
+		s.DDNSProfilesRaw = string(ddnsProfilesRaw)
+
+		overrideDomainsRaw, err := json.Marshal(sf.OverrideDDNSDomains)
+		if err != nil {
+			return nil, err
+		}
+		s.OverrideDDNSDomainsRaw = string(overrideDomainsRaw)
 	}
-	s.DDNSProfilesRaw = string(ddnsProfilesRaw)
 
-	overrideDomainsRaw, err := json.Marshal(sf.OverrideDDNSDomains)
-	if err != nil {
-		return nil, err
+	// Only update form fields. A concurrent transfer may have changed user_id,
+	// and a deleted server must never be inserted again.
+	saved := singleton.DB.Select(columns).Updates(&s)
+	if saved.Error != nil {
+		return nil, newGormError("%v", saved.Error)
 	}
-	s.OverrideDDNSDomainsRaw = string(overrideDomainsRaw)
-
-	if err := singleton.DB.Save(&s).Error; err != nil {
+	if saved.RowsAffected == 0 {
+		return nil, singleton.Localizer.ErrorT("server id %d does not exist", id)
+	}
+	if err := singleton.ServerShared.PublishSavedEdit(&s, writeDDNS); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, singleton.Localizer.ErrorT("server id %d does not exist", id)
+		}
 		return nil, newGormError("%v", err)
 	}
-
-	rs, _ := singleton.ServerShared.Get(s.ID)
-	s.CopyFromRunningServer(rs)
-	singleton.ServerShared.Update(&s, "")
 
 	return nil, nil
 }
@@ -129,64 +167,248 @@ func batchDeleteServer(c *gin.Context) (any, error) {
 	if !singleton.ServerShared.CheckPermission(c, slices.Values(servers)) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
+	// Deleting a server mid-transfer cancels the transfer and frees its UUID
+	// for re-enrolment; the destination user does not own it until the agent
+	// has rotated.
+	if slices.ContainsFunc(servers, func(id uint64) bool { return !serverRecordWritable(c, id) }) {
+		return nil, singleton.Localizer.ErrorT("permission denied")
+	}
 
+	// Only the caller's rows: see deletableRowIDs. Everything below works on
+	// the deleted IDs, so another user's server is never dropped from memory.
+	// Serialize with service/cron/alert-rule writes in a fixed order so
+	// concurrent edits cannot reintroduce deleted IDs after cleanup.
+	var (
+		deleted            []uint64
+		serviceSkipServers map[uint64]map[uint64]bool
+		cronServers        map[uint64][]uint64
+		alertRules         map[uint64][]*model.Rule
+	)
+	serviceWriteMu.Lock()
+	cronWriteMu.Lock()
+	alertRuleWriteMu.Lock()
 	err := singleton.DB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Unscoped().Delete(&model.Server{}, "id in (?)", servers).Error; err != nil {
+		var err error
+		if deleted, err = deletableRowIDs(tx, c, &model.Server{}, servers); err != nil {
 			return err
 		}
-		if err := tx.Unscoped().Delete(&model.ServerGroupServer{}, "server_id in (?)", servers).Error; err != nil {
+		if len(deleted) == 0 {
+			return nil
+		}
+		if err := tx.Unscoped().Delete(&model.Server{}, "id in (?)", deleted).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().Delete(&model.ServerGroupServer{}, "server_id in (?)", deleted).Error; err != nil {
+			return err
+		}
+		if serviceSkipServers, err = removeDeletedServiceSkipServers(tx, deleted); err != nil {
+			return err
+		}
+		if cronServers, err = removeDeletedCronServers(tx, deleted); err != nil {
+			return err
+		}
+		if alertRules, err = removeDeletedAlertRuleServers(tx, deleted); err != nil {
 			return err
 		}
 		return nil
 	})
 
 	if err != nil {
-		return nil, newGormError("%v", err)
+		alertRuleWriteMu.Unlock()
+		cronWriteMu.Unlock()
+		serviceWriteMu.Unlock()
+		return nil, batchDeleteError(err)
 	}
 
-	singleton.AlertsLock.Lock()
-	for _, sid := range servers {
-		for _, alert := range singleton.Alerts {
-			if singleton.AlertsCycleTransferStatsStore[alert.ID] != nil {
-				delete(singleton.AlertsCycleTransferStatsStore[alert.ID].ServerName, sid)
-				delete(singleton.AlertsCycleTransferStatsStore[alert.ID].Transfer, sid)
-				delete(singleton.AlertsCycleTransferStatsStore[alert.ID].NextUpdate, sid)
+	// Retire targets before dropping their exclusions. Keep the resource
+	// writers locked until they can only validate against the new server set.
+	singleton.ServerTransferShared.OnServersDeleted(deleted)
+	singleton.ServerShared.Delete(deleted)
+	singleton.InvalidateServiceGroups()
+	if len(serviceSkipServers) > 0 && singleton.ServiceSentinelShared != nil {
+		singleton.ServiceSentinelShared.UpdateSkipServers(serviceSkipServers)
+	}
+	if len(deleted) > 0 && singleton.CronShared != nil {
+		singleton.CronShared.UpdateServers(cronServers, deleted)
+	}
+	singleton.OnServersDeleted(alertRules, deleted)
+	alertRuleWriteMu.Unlock()
+	cronWriteMu.Unlock()
+	serviceWriteMu.Unlock()
+
+	if len(deleted) > 0 {
+		singleton.DB.Unscoped().Delete(&model.Transfer{}, "server_id in (?)", deleted)
+	}
+
+	singleton.DeleteServerSnapshots(deleted)
+	if err := singleton.Conf.RemoveIgnoredIPNotificationServers(deleted); err != nil {
+		log.Printf("NEZHA>> Failed to remove deleted servers from ignored_ip_notification: %v", err)
+	}
+	return nil, nil
+}
+
+// Clean up deleted server IDs across all owners' services, crons, and alert
+// rules: a member deleting their own server may remove an ID referenced by an
+// admin's resource.
+func removeDeletedServiceSkipServers(tx *gorm.DB, deleted []uint64) (map[uint64]map[uint64]bool, error) {
+	if !tx.Migrator().HasTable(&model.Service{}) {
+		return nil, nil
+	}
+	var services []model.Service
+	if err := tx.Session(&gorm.Session{SkipHooks: true}).
+		Select("id", "skip_servers_raw").
+		Where("skip_servers_raw IS NOT NULL AND skip_servers_raw <> '' AND skip_servers_raw <> '{}' AND skip_servers_raw <> 'null'").
+		Find(&services).Error; err != nil {
+		return nil, err
+	}
+	changed := make(map[uint64]map[uint64]bool)
+	for _, svc := range services {
+		var rawMap map[uint64]bool
+		if err := json.Unmarshal([]byte(svc.SkipServersRaw), &rawMap); err != nil {
+			continue
+		}
+		modified := false
+		for _, id := range deleted {
+			if _, ok := rawMap[id]; ok {
+				delete(rawMap, id)
+				modified = true
 			}
 		}
+		if !modified {
+			continue
+		}
+		remaining := model.EnabledIDSet(rawMap)
+		data, err := json.Marshal(remaining)
+		if err != nil {
+			return nil, err
+		}
+		if err := tx.Model(&model.Service{Common: model.Common{ID: svc.ID}}).
+			UpdateColumn("skip_servers_raw", string(data)).Error; err != nil {
+			return nil, err
+		}
+		changed[svc.ID] = remaining
 	}
-	singleton.DB.Unscoped().Delete(&model.Transfer{}, "server_id in (?)", servers)
-	singleton.AlertsLock.Unlock()
+	return changed, nil
+}
 
-	// Cancel any in-flight transfers BEFORE the in-memory ServerShared
-	// entry is dropped: the order shortens the window in which a
-	// concurrent Retry/Register could install a fresh pending entry for
-	// the same serverID and have it wiped by the cleanup. The
-	// transferID-guarded delete inside OnServersDeleted is the
-	// authoritative protection against that race; the ordering here is
-	// belt and braces.
-	singleton.ServerTransferShared.OnServersDeleted(servers)
-	singleton.ServerShared.Delete(servers)
-	return nil, nil
+func removeDeletedCronServers(tx *gorm.DB, deleted []uint64) (map[uint64][]uint64, error) {
+	if !tx.Migrator().HasTable(&model.Cron{}) {
+		return nil, nil
+	}
+	var crons []model.Cron
+	if err := tx.Session(&gorm.Session{SkipHooks: true}).
+		Select("id", "servers_raw").
+		Where("servers_raw IS NOT NULL AND servers_raw <> '' AND servers_raw <> '[]' AND servers_raw <> 'null'").
+		Find(&crons).Error; err != nil {
+		return nil, err
+	}
+	removed := make(map[uint64]bool, len(deleted))
+	for _, id := range deleted {
+		removed[id] = true
+	}
+	changed := make(map[uint64][]uint64)
+	for _, cr := range crons {
+		var rawServers []uint64
+		if err := json.Unmarshal([]byte(cr.ServersRaw), &rawServers); err != nil {
+			continue
+		}
+		remaining := slices.DeleteFunc(slices.Clone(rawServers), func(id uint64) bool { return removed[id] })
+		if len(remaining) == len(rawServers) {
+			continue
+		}
+		remaining = model.UniqueIDs(remaining)
+		if len(remaining) == 0 {
+			remaining = []uint64{}
+		}
+		data, err := json.Marshal(remaining)
+		if err != nil {
+			return nil, err
+		}
+		if err := tx.Model(&model.Cron{Common: model.Common{ID: cr.ID}}).
+			UpdateColumn("servers_raw", string(data)).Error; err != nil {
+			return nil, err
+		}
+		changed[cr.ID] = remaining
+	}
+	return changed, nil
+}
+
+func removeDeletedAlertRuleServers(tx *gorm.DB, deleted []uint64) (map[uint64][]*model.Rule, error) {
+	if !tx.Migrator().HasTable(&model.AlertRule{}) {
+		return nil, nil
+	}
+	var alertRules []model.AlertRule
+	if err := tx.Session(&gorm.Session{SkipHooks: true}).
+		Select("id", "rules_raw").
+		Where("rules_raw IS NOT NULL AND rules_raw <> '' AND rules_raw <> '[]' AND rules_raw <> 'null'").
+		Find(&alertRules).Error; err != nil {
+		return nil, err
+	}
+	changed := make(map[uint64][]*model.Rule)
+	for _, ar := range alertRules {
+		var rules []*model.Rule
+		if err := json.Unmarshal([]byte(ar.RulesRaw), &rules); err != nil {
+			continue
+		}
+		modified := false
+		for _, rule := range rules {
+			if rule == nil {
+				continue
+			}
+			ignoreModified := false
+			for _, id := range deleted {
+				if _, ok := rule.Ignore[id]; ok {
+					delete(rule.Ignore, id)
+					ignoreModified = true
+					modified = true
+				}
+				if _, ok := rule.CycleAdjustments[id]; ok {
+					delete(rule.CycleAdjustments, id)
+					modified = true
+				}
+			}
+			if ignoreModified {
+				rule.Ignore = model.EnabledIDSet(rule.Ignore)
+			}
+		}
+		if !modified {
+			continue
+		}
+		data, err := json.Marshal(rules)
+		if err != nil {
+			return nil, err
+		}
+		if err := tx.Model(&model.AlertRule{Common: model.Common{ID: ar.ID}}).
+			UpdateColumn("rules_raw", string(data)).Error; err != nil {
+			return nil, err
+		}
+		changed[ar.ID] = rules
+	}
+	return changed, nil
 }
 
 // Force update Agent
 // @Summary Force update Agent
 // @Security BearerAuth
 // @Schemes
-// @Description Force update Agent
+// @Description Instruct each Agent to download its own update. Success confirms dispatch only.
 // @Tags auth required
 // @Accept json
 // @param request body []uint64 true "id list"
 // @Produce json
-// @Success 200 {object} model.CommonResponse[model.ServerTaskResponse]
+// @Success 200 {object} model.CommonResponse[model.ForceUpdateResponse]
 // @Router /force-update/server [post]
-func forceUpdateServer(c *gin.Context) (*model.ServerTaskResponse, error) {
+func forceUpdateServer(c *gin.Context) (*model.ForceUpdateResponse, error) {
 	var forceUpdateServers []uint64
 	if err := c.ShouldBindJSON(&forceUpdateServers); err != nil {
 		return nil, err
 	}
 
-	forceUpdateResp := new(model.ServerTaskResponse)
+	if c.DefaultQuery("mode", "agent") != "agent" {
+		return nil, errors.New("unknown agent update mode")
+	}
+
+	forceUpdateResp := new(model.ForceUpdateResponse)
 
 	for _, sid := range forceUpdateServers {
 		server, _ := singleton.ServerShared.Get(sid)
@@ -200,9 +422,11 @@ func forceUpdateServer(c *gin.Context) (*model.ServerTaskResponse, error) {
 			continue
 		}
 		if server.GetTaskStream() != nil {
-			if err := server.SendTask(&pb.Task{
+			// Upgrade is a control operation too; recheck ownership and pending
+			// transitions at the actual send, including timeout cleanup.
+			if err := server.SendTaskGuarded(&pb.Task{
 				Type: model.TaskTypeUpgrade,
-			}); err != nil {
+			}, serverTaskAdmission(c, sid)); err != nil {
 				if errors.Is(err, model.ErrTaskStreamOffline) {
 					forceUpdateResp.Offline = append(forceUpdateResp.Offline, sid)
 				} else {
@@ -241,13 +465,27 @@ func getServerConfig(c *gin.Context) (string, error) {
 	if !ok || !s.HasPermission(c) || !patAllowsServer(c, id) {
 		return "", singleton.Localizer.ErrorT("permission denied")
 	}
+	releaseControl, controlErr := beginServerControl(c, id)
+	if controlErr != nil {
+		return "", controlErr
+	}
+	releaseControl() // Waiting for ConfigCache must not block ownership rollback.
 	if s.GetTaskStream() == nil {
 		return "", nil
 	}
 
-	if err := s.SendTask(&pb.Task{
+	// ConfigCache is one slot per server, not per request: a report whose
+	// reader disconnected or timed out stays in it. Drop it, so the answer can
+	// only be a report received after this caller was admitted. An older one
+	// may predate an ownership transfer and carry the previous owner's secret.
+	select {
+	case <-s.ConfigCache:
+	default:
+	}
+
+	if err := s.SendTaskGuarded(&pb.Task{
 		Type: model.TaskTypeReportConfig,
-	}); err != nil {
+	}, serverTaskAdmission(c, id)); err != nil {
 		if errors.Is(err, model.ErrTaskStreamOffline) {
 			return "", nil
 		}
@@ -255,11 +493,20 @@ func getServerConfig(c *gin.Context) (string, error) {
 	}
 
 	timeout := time.NewTimer(time.Second * 10)
+	defer timeout.Stop()
 	select {
+	case <-c.Request.Context().Done():
+		return "", c.Request.Context().Err()
 	case <-timeout.C:
 		return "", singleton.Localizer.ErrorT("operation timeout")
 	case data := <-s.ConfigCache:
-		timeout.Stop()
+		// Control was released for the wait, so ownership may have moved on
+		// and the report may already hold the next owner's credential.
+		releaseControl, controlErr := beginServerControl(c, id)
+		if controlErr != nil {
+			return "", controlErr
+		}
+		releaseControl()
 		switch data := data.(type) {
 		case string:
 			return data, nil
@@ -287,6 +534,8 @@ func setServerConfig(c *gin.Context) (*model.ServerTaskResponse, error) {
 	if err := c.ShouldBindJSON(&configForm); err != nil {
 		return nil, err
 	}
+	// 重复 ID 会向同一 agent 重复下发配置。
+	configForm.Servers = model.UniqueIDs(configForm.Servers)
 
 	var resp model.ServerTaskResponse
 	slist := singleton.ServerShared.GetList()
@@ -295,6 +544,10 @@ func setServerConfig(c *gin.Context) (*model.ServerTaskResponse, error) {
 		s, ok := slist[sid]
 		// Match getServerConfig: do not reveal whether a denied ID exists.
 		if !ok || !s.HasPermission(c) || !patAllowsServer(c, sid) {
+			return nil, singleton.Localizer.ErrorT("permission denied")
+		}
+		// The agent configuration controls the address reported to DDNS.
+		if s.EnableDDNS && !canWriteServerDDNS(c) {
 			return nil, singleton.Localizer.ErrorT("permission denied")
 		}
 		if s.GetTaskStream() == nil {
@@ -325,7 +578,10 @@ func setServerConfig(c *gin.Context) (*model.ServerTaskResponse, error) {
 					respMu.Unlock()
 					continue
 				}
-				if err := s.SendTask(task); err != nil {
+				// The transport can still be sending after its deadline returns.
+				// Keep ownership admission with the actual Send, not the HTTP call.
+				sendErr := s.SendTaskGuarded(task, serverConfigAdmission(c, s.ID))
+				if err := sendErr; err != nil {
 					respMu.Lock()
 					if errors.Is(err, model.ErrTaskStreamOffline) {
 						resp.Offline = append(resp.Offline, s.ID)
@@ -346,6 +602,13 @@ func setServerConfig(c *gin.Context) (*model.ServerTaskResponse, error) {
 	return &resp, nil
 }
 
+// batchMoveServerMaxIDs caps the id list of one batch-move request. Every
+// listed id, including unknown, foreign and repeated ones, is answered with
+// its own BatchMoveServerResult, so an unbounded list lets a small request
+// hold a response many times its size in memory. Matches the server_ids cap
+// of an API token.
+const batchMoveServerMaxIDs = 1000
+
 // Batch move servers to other user
 // @Summary Batch move servers to other user
 // @Security BearerAuth
@@ -361,6 +624,7 @@ func setServerConfig(c *gin.Context) (*model.ServerTaskResponse, error) {
 // @Description agent reconnects under the new secret (MarkVerified clears the
 // @Description pending window) or the transfer Cancel/Fail/Timeout-out and
 // @Description reverts Server.UserID to the source owner.
+// @Description At most 1000 server ids are accepted per request.
 // @Tags auth required
 // @Accept json
 // @Param request body model.BatchMoveServerForm true "BatchMoveServerForm"
@@ -371,6 +635,10 @@ func batchMoveServer(c *gin.Context) ([]model.BatchMoveServerResult, error) {
 	var moveForm model.BatchMoveServerForm
 	if err := c.ShouldBindJSON(&moveForm); err != nil {
 		return nil, err
+	}
+
+	if len(moveForm.Ids) > batchMoveServerMaxIDs {
+		return nil, singleton.Localizer.ErrorT("too many server ids (max %d)", batchMoveServerMaxIDs)
 	}
 
 	if moveForm.ToUser == 0 {
@@ -510,12 +778,10 @@ func getServerMetrics(c *gin.Context) (*model.ServerMetricsResponse, error) {
 	}
 
 	server, ok := singleton.ServerShared.Get(serverID)
-	if !ok {
+	// Hidden and unknown IDs deliberately share one response so sequential
+	// server IDs cannot be enumerated by callers who may not view them.
+	if !ok || server == nil || !userCanViewServer(c, server) {
 		return nil, singleton.Localizer.ErrorT("server not found")
-	}
-
-	if !userCanViewServer(c, server) {
-		return nil, singleton.Localizer.ErrorT("unauthorized")
 	}
 	_, isMember := c.Get(model.CtxKeyAuthorizedUser)
 

@@ -66,13 +66,18 @@ func listNotificationGroup(c *gin.Context) ([]*model.NotificationGroupResponseIt
 // @Success 200 {object} model.CommonResponse[any]
 // @Router /notification-group [post]
 func createNotificationGroup(c *gin.Context) (uint64, error) {
+	if patHasServerWhitelist(c) {
+		return 0, singleton.Localizer.ErrorT("permission denied")
+	}
 	var ngf model.NotificationGroupForm
 	if err := c.ShouldBindJSON(&ngf); err != nil {
 		return 0, err
 	}
+	// Compact removes adjacent duplicates only.
+	slices.Sort(ngf.Notifications)
 	ngf.Notifications = slices.Compact(ngf.Notifications)
 
-	if !singleton.NotificationShared.CheckPermission(c, slices.Values(ngf.Notifications)) {
+	if !singleton.NotificationShared.CheckBindPermission(c, slices.Values(ngf.Notifications)) {
 		return 0, singleton.Localizer.ErrorT("permission denied")
 	}
 
@@ -129,6 +134,9 @@ func createNotificationGroup(c *gin.Context) (uint64, error) {
 // @Success 200 {object} model.CommonResponse[any]
 // @Router /notification-group/{id} [patch]
 func updateNotificationGroup(c *gin.Context) (any, error) {
+	if patHasServerWhitelist(c) {
+		return nil, singleton.Localizer.ErrorT("permission denied")
+	}
 	idStr := c.Param("id")
 
 	id, err := strconv.ParseUint(idStr, 10, 64)
@@ -141,13 +149,17 @@ func updateNotificationGroup(c *gin.Context) (any, error) {
 		return nil, err
 	}
 
-	if !singleton.NotificationShared.CheckPermission(c, slices.Values(ngf.Notifications)) {
+	// Compact removes adjacent duplicates only.
+	slices.Sort(ngf.Notifications)
+	ngf.Notifications = slices.Compact(ngf.Notifications)
+
+	if !singleton.NotificationShared.CheckBindPermission(c, slices.Values(ngf.Notifications)) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
 
 	var ngDB model.NotificationGroup
 	if err := singleton.DB.First(&ngDB, id).Error; err != nil {
-		return nil, singleton.Localizer.ErrorT("group id %d does not exist", id)
+		return nil, missingResourceError(c, singleton.Localizer.ErrorT("group id %d does not exist", id))
 	}
 
 	if !ngDB.HasPermission(c) {
@@ -155,7 +167,6 @@ func updateNotificationGroup(c *gin.Context) (any, error) {
 	}
 
 	ngDB.Name = ngf.Name
-	ngf.Notifications = slices.Compact(ngf.Notifications)
 
 	var count int64
 	if err := singleton.DB.Model(&model.Notification{}).Where("id in (?)", ngf.Notifications).Count(&count).Error; err != nil {
@@ -208,6 +219,9 @@ func updateNotificationGroup(c *gin.Context) (any, error) {
 // @Success 200 {object} model.CommonResponse[any]
 // @Router /batch-delete/notification-group [post]
 func batchDeleteNotificationGroup(c *gin.Context) (any, error) {
+	if patHasServerWhitelist(c) {
+		return nil, singleton.Localizer.ErrorT("permission denied")
+	}
 	var ngn []uint64
 	if err := c.ShouldBindJSON(&ngn); err != nil {
 		return nil, err
@@ -224,20 +238,29 @@ func batchDeleteNotificationGroup(c *gin.Context) (any, error) {
 		}
 	}
 
+	// Only the caller's rows: see deletableRowIDs. This endpoint was missed
+	// by the fix of GHSA-wx5f-wmgm-ghf4; the SELECT above cannot see a group
+	// committed after it, so an unscoped DELETE removed other users' new
+	// groups (GHSA-rx7f-phgv-7w2g).
+	var deleted []uint64
 	err := singleton.DB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Unscoped().Delete(&model.NotificationGroup{}, "id in (?)", ngn).Error; err != nil {
+		var err error
+		if deleted, err = deletableRowIDs(tx, c, &model.NotificationGroup{}, ngn); err != nil || len(deleted) == 0 {
 			return err
 		}
-		if err := tx.Unscoped().Delete(&model.NotificationGroupNotification{}, "notification_group_id in (?)", ngn).Error; err != nil {
+		if err := tx.Unscoped().Delete(&model.NotificationGroup{}, "id in (?)", deleted).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().Delete(&model.NotificationGroupNotification{}, "notification_group_id in (?)", deleted).Error; err != nil {
 			return err
 		}
 		return nil
 	})
 
 	if err != nil {
-		return nil, newGormError("%v", err)
+		return nil, batchDeleteError(err)
 	}
 
-	singleton.NotificationShared.DeleteGroup(ngn)
+	singleton.NotificationShared.DeleteGroup(deleted)
 	return nil, nil
 }

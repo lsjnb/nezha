@@ -3,14 +3,20 @@ package controller
 import (
 	"slices"
 	"strconv"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jinzhu/copier"
-	"golang.org/x/net/idna"
 
 	"github.com/lsjnb/nezha/model"
 	"github.com/lsjnb/nezha/service/singleton"
 )
+
+// ddnsWriteMu makes reading a profile, writing it back and publishing it to
+// DDNSShared one step with respect to batchDeleteDDNS, so that neither the
+// database nor the registry the DDNS worker reads gets back a profile whose
+// deletion has already been answered.
+var ddnsWriteMu sync.Mutex
 
 // List DDNS Profiles
 // @Summary List DDNS profiles
@@ -54,6 +60,9 @@ func listDDNS(c *gin.Context) ([]*model.DDNSProfile, error) {
 // @Success 200 {object} model.CommonResponse[uint64]
 // @Router /ddns [post]
 func createDDNS(c *gin.Context) (uint64, error) {
+	if patHasServerWhitelist(c) {
+		return 0, singleton.Localizer.ErrorT("permission denied")
+	}
 	var df model.DDNSForm
 	var p model.DDNSProfile
 
@@ -63,6 +72,10 @@ func createDDNS(c *gin.Context) (uint64, error) {
 
 	if df.MaxRetries < 1 || df.MaxRetries > 10 {
 		return 0, singleton.Localizer.ErrorT("the retry count must be an integer between 1 and 10")
+	}
+
+	if err := validateDDNSProvider(df.Provider); err != nil {
+		return 0, err
 	}
 
 	p.UserID = getUid(c)
@@ -82,14 +95,12 @@ func createDDNS(c *gin.Context) (uint64, error) {
 	p.WebhookRequestBody = df.WebhookRequestBody
 	p.WebhookHeaders = df.WebhookHeaders
 
-	for n, domain := range p.Domains {
-		// IDN to ASCII
-		domainValid, domainErr := idna.Lookup.ToASCII(domain)
-		if domainErr != nil {
-			return 0, singleton.Localizer.ErrorT("error parsing %s: %v", domain, domainErr)
-		}
-		p.Domains[n] = domainValid
+	// IDN→ASCII、去重并限制数量（GHSA-8fgr-wx8p-v6q7）。
+	domains, err := normalizeDDNSDomains(p.Domains)
+	if err != nil {
+		return 0, err
 	}
+	p.Domains = domains
 
 	if err := singleton.DB.Create(&p).Error; err != nil {
 		return 0, newGormError("%v", err)
@@ -112,6 +123,9 @@ func createDDNS(c *gin.Context) (uint64, error) {
 // @Success 200 {object} model.CommonResponse[any]
 // @Router /ddns/{id} [patch]
 func updateDDNS(c *gin.Context) (any, error) {
+	if patHasServerWhitelist(c) {
+		return nil, singleton.Localizer.ErrorT("permission denied")
+	}
 	idStr := c.Param("id")
 
 	id, err := strconv.ParseUint(idStr, 10, 64)
@@ -128,9 +142,16 @@ func updateDDNS(c *gin.Context) (any, error) {
 		return nil, singleton.Localizer.ErrorT("the retry count must be an integer between 1 and 10")
 	}
 
+	if err := validateDDNSProvider(df.Provider); err != nil {
+		return nil, err
+	}
+
+	ddnsWriteMu.Lock()
+	defer ddnsWriteMu.Unlock()
+
 	var p model.DDNSProfile
 	if err = singleton.DB.First(&p, id).Error; err != nil {
-		return nil, singleton.Localizer.ErrorT("profile id %d does not exist", id)
+		return nil, missingResourceError(c, singleton.Localizer.ErrorT("profile id %d does not exist", id))
 	}
 
 	if !p.HasPermission(c) {
@@ -163,17 +184,21 @@ func updateDDNS(c *gin.Context) (any, error) {
 		p.WebhookRequestBody = df.WebhookRequestBody
 	}
 
-	for n, domain := range p.Domains {
-		// IDN to ASCII
-		domainValid, domainErr := idna.Lookup.ToASCII(domain)
-		if domainErr != nil {
-			return nil, singleton.Localizer.ErrorT("error parsing %s: %v", domain, domainErr)
-		}
-		p.Domains[n] = domainValid
+	// IDN→ASCII、去重并限制数量（GHSA-8fgr-wx8p-v6q7）。
+	domains, err := normalizeDDNSDomains(p.Domains)
+	if err != nil {
+		return nil, err
 	}
+	p.Domains = domains
 
-	if err = singleton.DB.Save(&p).Error; err != nil {
-		return nil, newGormError("%v", err)
+	// Not Save: it inserts the row again, under its old id, when its UPDATE
+	// matches nothing, i.e. when the profile has been deleted since it was read.
+	updated := singleton.DB.Model(&p).Select("*").Updates(&p)
+	if updated.Error != nil {
+		return nil, newGormError("%v", updated.Error)
+	}
+	if updated.RowsAffected == 0 {
+		return nil, singleton.Localizer.ErrorT("profile id %d does not exist", id)
 	}
 
 	singleton.DDNSShared.Update(&p)
@@ -193,6 +218,9 @@ func updateDDNS(c *gin.Context) (any, error) {
 // @Success 200 {object} model.CommonResponse[any]
 // @Router /batch-delete/ddns [post]
 func batchDeleteDDNS(c *gin.Context) (any, error) {
+	if patHasServerWhitelist(c) {
+		return nil, singleton.Localizer.ErrorT("permission denied")
+	}
 	var ddnsConfigs []uint64
 
 	if err := c.ShouldBindJSON(&ddnsConfigs); err != nil {
@@ -203,12 +231,26 @@ func batchDeleteDDNS(c *gin.Context) (any, error) {
 		return nil, singleton.Localizer.ErrorT("permission denied")
 	}
 
+	ddnsWriteMu.Lock()
+	defer ddnsWriteMu.Unlock()
+
 	if err := singleton.DB.Unscoped().Delete(&model.DDNSProfile{}, "id in (?)", ddnsConfigs).Error; err != nil {
 		return nil, newGormError("%v", err)
 	}
 
 	singleton.DDNSShared.Delete(ddnsConfigs)
 	return nil, nil
+}
+
+// validateDDNSProvider rejects a provider the dashboard cannot run, which
+// would otherwise only surface as a failed DDNS update later on. Profiles
+// stored before this check keep loading as they are; they only have to name a
+// supported provider when they are saved again.
+func validateDDNSProvider(provider string) error {
+	if !slices.Contains(model.ProviderList[:], provider) {
+		return singleton.Localizer.ErrorT("unsupported DDNS provider")
+	}
+	return nil
 }
 
 // List DDNS Providers

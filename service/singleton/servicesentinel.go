@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jinzhu/copier"
+	"github.com/robfig/cron/v3"
 	"golang.org/x/exp/constraints"
 
 	"github.com/lsjnb/nezha/model"
@@ -25,6 +25,13 @@ import (
 
 const (
 	_CurrentStatusSize = 30 // initial capacity for the rolling service window
+
+	// serviceHistoryQueueSize bounds the history rows waiting for the database.
+	serviceHistoryQueueSize = 256
+	// rejectedReportLogInterval is the minimum spacing between two "Incorrect
+	// service monitor report" log lines. The reporting agent decides how many
+	// results get rejected, so the line must not be written once per result.
+	rejectedReportLogInterval = time.Second
 )
 
 var serviceEventSequence atomic.Uint64
@@ -81,7 +88,7 @@ func (status *serviceTaskStatus) appendResult(now time.Time, reporter uint64, re
 	sample := bucket.reporters[reporter]
 	if result.Successful {
 		sample.successful = true
-		sample.delay = float64(result.Delay)
+		sample.delay = model.FiniteStateValue(float64(result.Delay))
 	} else {
 		sample.failed = true
 	}
@@ -96,7 +103,7 @@ func (status *serviceTaskStatus) appendResult(now time.Time, reporter uint64, re
 	}
 	if result.Successful {
 		status.history.Up++
-		status.history.Delay = (status.history.Delay*float64(status.history.Up-1) + float64(result.Delay)) / float64(status.history.Up)
+		status.history.Delay = (status.history.Delay*float64(status.history.Up-1) + model.FiniteStateValue(float64(result.Delay))) / float64(status.history.Up)
 	} else {
 		status.history.Down++
 	}
@@ -115,20 +122,81 @@ func (ss *ServiceSentinel) flushServiceHistory(serviceID uint64, status *service
 		return
 	}
 	if !TSDBEnabled() {
-		if err := DB.Create(&model.ServiceHistory{
+		if !ss.saveServiceHistory(&model.ServiceHistory{
 			CreatedAt: status.lastHistoryAt,
 			ServiceID: serviceID,
 			AvgDelay:  status.history.Delay,
 			Data:      status.lastData,
 			Up:        status.history.Up,
 			Down:      status.history.Down,
-		}).Error; err != nil {
-			log.Printf("sysctl>> Failed to save service monitor metrics: %v", err)
+		}) {
 			return
 		}
 	}
 	status.history = serviceResponseData{}
 	status.lastHistoryAt = now
+}
+
+// saveServiceHistory hands a history row to historyWriter without waiting for
+// the database, and reports whether the row was taken. Its callers run on the
+// one worker that processes the probe results of every user, and hold the
+// locks that report processing, the service API and server changes all need;
+// an insert waits for a connection and for SQLite's single write lock, for as
+// long as busy_timeout allows.
+func (ss *ServiceSentinel) saveServiceHistory(row *model.ServiceHistory) bool {
+	// Without a writer (a sentinel not built by NewServiceSentinel, or one
+	// whose worker has exited) the row is stored in place.
+	if ss.historyQueue == nil || ss.historyClosed.Load() {
+		if err := DB.Create(row).Error; err != nil {
+			log.Printf("NEZHA>> Failed to save service monitor metrics: %v", err)
+			return false
+		}
+		return true
+	}
+	select {
+	case ss.historyQueue <- row:
+		return true
+	default:
+		// historyWriter logs the count, so a busy database is not answered
+		// with a log line per probe result.
+		ss.historyRefused.Add(1)
+		return false
+	}
+}
+
+// historyWriter stores the queued history rows. Everything that queued up
+// behind a slow insert goes into the next one, so the queue empties each time
+// the database is free.
+func (ss *ServiceSentinel) historyWriter() {
+	var rows []*model.ServiceHistory
+	for row := range ss.historyQueue {
+		rows = append(rows, row)
+		// This is the only receiver, so the rows counted here are there to take.
+		for queued := len(ss.historyQueue); queued > 0; queued-- {
+			rows = append(rows, <-ss.historyQueue)
+		}
+		rows = storeServiceHistory(rows)
+		if refused := ss.historyRefused.Swap(0); refused > 0 {
+			log.Printf("NEZHA>> Failed to save service monitor metrics: history queue was full %d times", refused)
+		}
+	}
+}
+
+// storeServiceHistory inserts the rows and returns those to insert again with
+// the next ones. As when each row was stored by the report that produced it, a
+// ping average that cannot be stored is lost, and a 15-minute summary
+// (server_id = 0) is tried again; the newest queue's worth of those is kept.
+func storeServiceHistory(rows []*model.ServiceHistory) []*model.ServiceHistory {
+	err := DB.Create(&rows).Error
+	if err == nil {
+		return nil
+	}
+	log.Printf("NEZHA>> Failed to save service monitor metrics: %v", err)
+	rows = slices.DeleteFunc(rows, func(row *model.ServiceHistory) bool { return row.ServerID != 0 })
+	if excess := len(rows) - serviceHistoryQueueSize; excess > 0 {
+		rows = slices.Delete(rows, 0, excess)
+	}
+	return rows
 }
 
 func (status *serviceTaskStatus) responseData() serviceResponseData {
@@ -162,6 +230,11 @@ type pingStore struct {
 type ServiceSentinel struct {
 	// 服务监控任务上报通道
 	serviceReportChannel chan ReportData // 服务状态汇报管道
+	// historyQueue carries history rows from the worker to historyWriter. The
+	// worker closes it when it exits, after setting historyClosed.
+	historyQueue   chan *model.ServiceHistory
+	historyClosed  atomic.Bool
+	historyRefused atomic.Uint64 // times the full queue did not take a row
 	// 服务监控任务调度通道
 	dispatchBus chan<- *model.Service
 
@@ -194,12 +267,17 @@ type ServiceSentinel struct {
 	// restoring globals.
 	closeOnce sync.Once
 	workerWG  sync.WaitGroup
+
+	// Throttle state of logRejectedReport; only the worker goroutine touches it.
+	rejectedReportLoggedAt    time.Time
+	rejectedReportsSuppressed uint64
 }
 
 // NewServiceSentinel 创建服务监控器
 func NewServiceSentinel(serviceSentinelDispatchBus chan<- *model.Service) (*ServiceSentinel, error) {
 	ss := &ServiceSentinel{
 		serviceReportChannel:     make(chan ReportData, 200),
+		historyQueue:             make(chan *model.ServiceHistory, serviceHistoryQueueSize),
 		serviceStatusToday:       make(map[uint64]*_TodayStatsOfService),
 		serviceCurrentStatusData: make(map[uint64]*serviceTaskStatus),
 		serviceResponseDataStore: make(map[uint64]serviceResponseData),
@@ -222,10 +300,17 @@ func NewServiceSentinel(serviceSentinelDispatchBus chan<- *model.Service) (*Serv
 	ss.loadTodayStats(today)
 
 	// 启动服务监控器
-	ss.workerWG.Add(1)
+	ss.workerWG.Add(2)
 	go func() {
 		defer ss.workerWG.Done()
 		ss.worker()
+		ss.historyClosed.Store(true)
+		close(ss.historyQueue)
+	}()
+	// 历史记录由独立协程写入数据库，worker 不等待数据库
+	go func() {
+		defer ss.workerWG.Done()
+		ss.historyWriter()
 	}()
 
 	// 每日将游标往后推一天
@@ -235,7 +320,7 @@ func NewServiceSentinel(serviceSentinelDispatchBus chan<- *model.Service) (*Serv
 	}
 
 	// 每周日凌晨 4:00 执行系统存储维护
-	_, err = CronShared.AddFunc("0 0 4 * * 0", PerformMaintenance)
+	_, err = CronShared.AddFunc("0 0 4 * * 0", func() { _ = PerformMaintenance() })
 	if err != nil {
 		log.Printf("sysctl>> Warning: failed to schedule maintenance task: %v", err)
 	}
@@ -276,6 +361,13 @@ func (ss *ServiceSentinel) Dispatch(r ReportData) {
 	ss.serviceReportChannel <- r
 }
 
+// NewServiceSentinelForReportCapture returns a sentinel that only accepts
+// Dispatch and hands every report to reports. Tests in other packages use it
+// to observe what the RPC layer forwards.
+func NewServiceSentinelForReportCapture(reports chan ReportData) *ServiceSentinel {
+	return &ServiceSentinel{serviceReportChannel: reports}
+}
+
 // sortServices 按 DisplayIndex 降序、ID 升序排列服务列表
 func sortServices(services []*model.Service) {
 	slices.SortFunc(services, func(a, b *model.Service) int {
@@ -297,6 +389,64 @@ func (ss *ServiceSentinel) UpdateServiceList() {
 	sortServices(ss.serviceList)
 }
 
+// UpdateServerGroups publishes committed selections without restarting probes
+// or invalidating service status. Readers may still hold the previous pointers.
+func (ss *ServiceSentinel) UpdateServerGroups(groupsByService map[uint64][]uint64) {
+	ss.servicesLock.Lock()
+	defer ss.servicesLock.Unlock()
+	ss.serviceListLock.Lock()
+	defer ss.serviceListLock.Unlock()
+
+	for id, groups := range groupsByService {
+		if current := ss.services[id]; current != nil {
+			next := *current
+			next.ServerGroupIDs = slices.Clone(groups)
+			ss.services[id] = &next
+		}
+	}
+	for i, service := range ss.serviceList {
+		if _, changed := groupsByService[service.ID]; changed {
+			ss.serviceList[i] = ss.services[service.ID]
+		}
+	}
+}
+
+// UpdateSkipServers publishes committed explicit server selections without
+// restarting probes or invalidating service status. Readers may still hold
+// the previous pointers.
+func (ss *ServiceSentinel) UpdateSkipServers(skipServersByService map[uint64]map[uint64]bool) {
+	ss.servicesLock.Lock()
+	defer ss.servicesLock.Unlock()
+	ss.serviceListLock.Lock()
+	defer ss.serviceListLock.Unlock()
+
+	for id, skipServers := range skipServersByService {
+		if current := ss.services[id]; current != nil {
+			next := *current
+			if skipServers == nil {
+				next.SkipServers = make(map[uint64]bool)
+			} else {
+				next.SkipServers = maps.Clone(skipServers)
+			}
+			ss.services[id] = &next
+		}
+	}
+	for i, service := range ss.serviceList {
+		if _, changed := skipServersByService[service.ID]; changed {
+			ss.serviceList[i] = ss.services[service.ID]
+		}
+	}
+}
+
+func (ss *ServiceSentinel) scheduleService(service *model.Service) (cron.EntryID, error) {
+	id := service.ID
+	return CronShared.AddFunc(service.CronSpec(), func() {
+		if current, ok := ss.Get(id); ok {
+			ss.dispatchBus <- current
+		}
+	})
+}
+
 // loadServiceHistory 加载服务监控器的历史状态信息
 func (ss *ServiceSentinel) loadServiceHistory() error {
 	var services []*model.Service
@@ -314,15 +464,28 @@ func (ss *ServiceSentinel) loadServiceHistory() error {
 			log.Printf("sysctl>> quarantining service %d: %v", service.ID, err)
 			continue
 		}
-		task := service
-		// 通过cron定时将服务监控任务传递给任务调度管道
-		service.CronJobID, err = CronShared.AddFunc(task.CronSpec(), func() {
-			ss.dispatchBus <- task
-		})
-		if err != nil {
-			return err
+		if service.Duration > model.MaxServiceDuration {
+			log.Printf("NEZHA>> quarantining service %d: duration exceeds 30 days", service.ID)
+			continue
 		}
+		if err := model.ValidateServiceLatency(service.MinLatency, service.MaxLatency); err != nil {
+			// A row stored before thresholds were validated would make the whole
+			// service list unparsable for its owner and for every admin.
+			log.Printf("NEZHA>> quarantining service %d: %v", service.ID, err)
+			continue
+		}
+		if err := model.ValidateServiceTarget(service.Target); err != nil {
+			log.Printf("NEZHA>> quarantining service %d: %v", service.ID, err)
+			continue
+		}
+		service.CronJobID, err = ss.scheduleService(service)
+		if err != nil {
+			log.Printf("NEZHA>> quarantining service %d: %v", service.ID, err)
+			continue
+		}
+		ss.servicesLock.Lock()
 		ss.services[service.ID] = service
+		ss.servicesLock.Unlock()
 		ss.serviceCurrentStatusData[service.ID] = new(serviceTaskStatus)
 		ss.serviceCurrentStatusData[service.ID].result = make([]serviceWindowBucket, 0, _CurrentStatusSize)
 		ss.serviceStatusToday[service.ID] = &_TodayStatsOfService{}
@@ -431,10 +594,18 @@ func (ss *ServiceSentinel) loadTodayStats(today time.Time) {
 		totalDelay := make(map[uint64]float64)
 		totalDelayCount := make(map[uint64]int)
 		for _, mh := range mhs {
-			ss.serviceStatusToday[mh.ServiceID].Up += mh.Up
-			ss.monthlyStatus[mh.ServiceID].TotalUp += mh.Up
-			ss.serviceStatusToday[mh.ServiceID].Down += mh.Down
-			ss.monthlyStatus[mh.ServiceID].TotalDown += mh.Down
+			todayStats := ss.serviceStatusToday[mh.ServiceID]
+			monthlyStats := ss.monthlyStatus[mh.ServiceID]
+			// History can outlive a deleted service or belong to a quarantined
+			// service. Neither has startup status entries; skip its rows before
+			// accumulating counts or delays so retained history cannot panic startup.
+			if todayStats == nil || monthlyStats == nil {
+				continue
+			}
+			todayStats.Up += mh.Up
+			monthlyStats.TotalUp += mh.Up
+			todayStats.Down += mh.Down
+			monthlyStats.TotalDown += mh.Down
 			totalDelay[mh.ServiceID] += mh.AvgDelay
 			totalDelayCount[mh.ServiceID]++
 		}
@@ -451,6 +622,9 @@ func (ss *ServiceSentinel) Update(m *model.Service) error {
 	if err := model.ValidateServiceMonitorType(uint64(m.Type)); err != nil {
 		return err
 	}
+	if err := model.ValidateServiceTarget(m.Target); err != nil {
+		return err
+	}
 
 	ss.serviceResponseDataStoreLock.Lock()
 	defer ss.serviceResponseDataStoreLock.Unlock()
@@ -461,9 +635,7 @@ func (ss *ServiceSentinel) Update(m *model.Service) error {
 
 	var err error
 	// 写入新任务
-	m.CronJobID, err = CronShared.AddFunc(m.CronSpec(), func() {
-		ss.dispatchBus <- m
-	})
+	m.CronJobID, err = ss.scheduleService(m)
 	if err != nil {
 		return err
 	}
@@ -495,6 +667,16 @@ func (ss *ServiceSentinel) Update(m *model.Service) error {
 }
 
 func (ss *ServiceSentinel) Delete(ids []uint64) {
+	// Runs after the locks below are released: every Remove makes the
+	// scheduler copy and sort all of its entries, and every probe result
+	// waits for these locks.
+	var jobs []cron.EntryID
+	defer func() {
+		for _, job := range jobs {
+			CronShared.Remove(job)
+		}
+	}()
+
 	ss.serviceResponseDataStoreLock.Lock()
 	defer ss.serviceResponseDataStoreLock.Unlock()
 	ss.monthlyStatusLock.Lock()
@@ -519,7 +701,7 @@ func (ss *ServiceSentinel) Delete(ids []uint64) {
 		// ids are cleaned from memory — their service records were already deleted
 		// from the database, producing zombie services.
 		if svc := ss.services[id]; svc != nil {
-			CronShared.Remove(svc.CronJobID)
+			jobs = append(jobs, svc.CronJobID)
 		}
 		delete(ss.services, id)
 
@@ -562,16 +744,26 @@ func (ss *ServiceSentinel) LoadStats() map[uint64]*serviceResponseItem {
 		ss.monthlyStatus[k].CurrentUp = v.Up
 	}
 
-	return ss.monthlyStatus
+	// Snapshot both the service metadata and day buckets under the same locks.
+	// They can change while the HTTP handler filters and encodes this response.
+	stats := make(map[uint64]*serviceResponseItem, len(ss.monthlyStatus))
+	for id, live := range ss.monthlyStatus {
+		item := *live
+		item.Up = new(*live.Up)
+		item.Down = new(*live.Down)
+		item.Delay = new(*live.Delay)
+		stats[id] = &item
+	}
+	return stats
 }
 
 func (ss *ServiceSentinel) CopyStats() map[uint64]model.ServiceResponseItem {
-	var stats map[uint64]*serviceResponseItem
-	copier.Copy(&stats, ss.LoadStats())
+	stats := ss.LoadStats()
 
 	sri := make(map[uint64]model.ServiceResponseItem)
 	for k, service := range stats {
 		service.ServiceName = service.service.Name
+		service.DisplayIndex = service.service.DisplayIndex
 		sri[k] = service.ServiceResponseItem
 	}
 
@@ -618,24 +810,26 @@ func canReportServiceResult(service *model.Service, reporter *model.Server, task
 	if service == nil || reporter == nil || uint64(service.Type) != taskType {
 		return false
 	}
-	switch service.Cover {
-	case model.ServiceCoverAll:
-		if service.SkipServers[reporter.ID] {
-			return false
-		}
-	case model.ServiceCoverIgnoreAll:
-		if !service.SkipServers[reporter.ID] {
-			return false
-		}
-	default:
+	if !ServiceCoversServer(service, reporter.ID) {
 		return false
 	}
+	return serverTaskResultAdmitted(reporter, service.UserID)
+}
 
-	return service.UserID == reporter.GetUserID() || userIsAdmin(service.UserID)
+// serviceTrustsReporter reports whether an accepted result may move the state
+// the service shares between its reporters: availability, alerts, trigger
+// tasks and the TLS baseline. An admin-owned service is dispatched to covered
+// servers of every user and canReportServiceResult accepts their results, but
+// a member can enrol any number of servers, so only servers of the service
+// owner or of an admin are witnesses.
+func serviceTrustsReporter(service *model.Service, reporter *model.Server) bool {
+	reporterOwner := reporter.GetUserID()
+	return reporterOwner == service.UserID || userIsAdmin(reporterOwner)
 }
 
 // Close shuts down the ServiceSentinel worker goroutine and waits for it to
-// exit. It is idempotent and safe to call more than once.
+// exit, and for the history rows it queued to be stored. It is idempotent and
+// safe to call more than once.
 //
 // Why this exists: the worker reads multiple package-level globals during
 // each report (Conf, CronShared via notifyCheck, NotificationShared via
@@ -674,6 +868,26 @@ func (ss *ServiceSentinel) worker() {
 	}
 }
 
+// logRejectedReport records a result that failed canReportServiceResult.
+//
+// Both the size and the number of rejected results are chosen by the reporting
+// agent, so the line carries identifiers only — never the result itself, whose
+// data field can be megabytes and is escaped to several times that by %v — and
+// is written at most once per rejectedReportLogInterval. Formatting happens on
+// the single worker goroutine: a slow line here stalls every tenant's results
+// and lets the report channel back up.
+func (ss *ServiceSentinel) logRejectedReport(r ReportData) {
+	now := time.Now()
+	if now.Sub(ss.rejectedReportLoggedAt) < rejectedReportLogInterval {
+		ss.rejectedReportsSuppressed++
+		return
+	}
+	log.Printf("NEZHA>> Incorrect service monitor report: serviceID=%d type=%d reporterID=%d suppressedSinceLast=%d",
+		r.Data.GetId(), r.Data.GetType(), r.Reporter, ss.rejectedReportsSuppressed)
+	ss.rejectedReportLoggedAt = now
+	ss.rejectedReportsSuppressed = 0
+}
+
 func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass) {
 	serverShared.lockLifecycleRead()
 	defer serverShared.unlockLifecycleRead()
@@ -682,7 +896,7 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 	reporter, _ := serverShared.Get(r.Reporter)
 	// 入站结果必须匹配出站任务派发边界，避免 agent 伪造其他服务 ID 写入监控状态。
 	if !canReportServiceResult(cs, reporter, r.Data.GetType()) {
-		log.Printf("sysctl>> Incorrect service monitor report %+v", r)
+		ss.logRejectedReport(r)
 		return
 	}
 	if ss.serviceReportValidatedHook != nil {
@@ -703,7 +917,7 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 	}
 	cs = currentService
 
-	if mh.Type == model.TaskTypeTCPPing || mh.Type == model.TaskTypeICMPPing {
+	if model.IsPingMonitorType(mh.Type) {
 		// TCP/ICMP Ping 使用平均值计算后再写入
 		serviceTcpMap, ok := ss.serviceResponsePing[mh.GetId()]
 		if !ok {
@@ -731,14 +945,15 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 					log.Printf("sysctl>> Failed to save service monitor metrics to TSDB: %v", err)
 				}
 			} else {
-				if err := DB.Create(&model.ServiceHistory{
+				ss.saveServiceHistory(&model.ServiceHistory{
+					CreatedAt: time.Now(), // the row is stored later
 					ServiceID: mh.GetId(),
 					AvgDelay:  ts.ping,
 					Data:      mh.Data,
 					ServerID:  r.Reporter,
-				}).Error; err != nil {
-					log.Printf("sysctl>> Failed to save service monitor metrics: %v", err)
-				}
+					Up:        uint64(ts.successCount),
+					Down:      uint64(ts.count - ts.successCount),
+				})
 			}
 			ts.count = 0
 			ts.ping = 0
@@ -757,6 +972,12 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 				log.Printf("sysctl>> Failed to save service monitor metrics to TSDB: %v", err)
 			}
 		}
+	}
+
+	// A covered server of another user keeps the per-server history written
+	// above, but must not decide the service's shared state.
+	if !serviceTrustsReporter(cs, reporter) {
+		return
 	}
 
 	// 写入当天状态
@@ -782,16 +1003,16 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 
 	// 计算在线率，
 	var stateCode uint8
+	var upPercent uint64
+	var hasStats bool
 	{
-		upPercent := uint64(0)
 		rd := ss.serviceResponseDataStore[mh.GetId()]
 		if rd.Down+rd.Up > 0 {
 			upPercent = rd.Up * 100 / (rd.Down + rd.Up)
-		}
-		if rd.Down+rd.Up == 0 {
-			stateCode = StatusNoData
-		} else {
+			hasStats = true
 			stateCode = GetStatusCode(upPercent)
+		} else {
+			stateCode = StatusNoData
 		}
 	}
 
@@ -809,7 +1030,7 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 			serviceCurrentStatusData.stateEpoch = serviceEventSequence.Add(1)
 		}
 
-		notifyCheck(&r, m, cs, mh, lastStatus, stateCode, serviceCurrentStatusData.stateEpoch)
+		notifyCheck(&r, m, cs, mh, lastStatus, stateCode, upPercent, hasStats, serviceCurrentStatusData.stateEpoch)
 	}
 
 	// TLS 证书报警仅适用于 HTTPS 探针。其它探针的任意响应文本
@@ -817,6 +1038,11 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 	if mh.Type == model.TaskTypeHTTPGet && strings.HasPrefix(strings.ToLower(cs.Target), "https://") {
 		if ss.serviceReportBeforeTLSSideEffectsHook != nil {
 			ss.serviceReportBeforeTLSSideEffectsHook(mh.GetId())
+		}
+		reporterServer := m[r.Reporter]
+		var reporterName string
+		if reporterServer != nil {
+			reporterName = reporterServer.Name
 		}
 		var errMsg string
 		if strings.HasPrefix(mh.Data, "SSL证书错误：") {
@@ -827,14 +1053,16 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 				errMsg = mh.Data
 				if cs.Notify {
 					muteLabel := NotificationMuteLabel.ServiceTLS(mh.GetId(), "network")
-					NotificationShared.SendNotificationAsync(cs.NotificationGroupID, Localizer.Tf("[TLS] Fetch cert info failed, Reporter: %s, Error: %s", cs.Name, errMsg), muteLabel)
+					NotificationShared.SendNotificationAsync(cs.NotificationGroupID, FormatTLSFetchErrorNotification(cs.Name, reporterName, errMsg), muteLabel, serverExtForNotification(reporterServer)...)
 				}
 			}
 		} else {
 			// 清除网络错误静音缓存
 			NotificationShared.UnMuteNotification(cs.NotificationGroupID, NotificationMuteLabel.ServiceTLS(mh.GetId(), "network"))
 
-			var newCert = strings.Split(mh.Data, "|")
+			// 证书资料来自 Agent，只读取 "签发者|过期时间" 两个字段；
+			// 限制切分数量，避免为超长文本中的每个分隔符分配字段。
+			var newCert = strings.SplitN(mh.Data, "|", 3)
 			if len(newCert) > 1 {
 				enableNotify := cs.Notify
 				expiresNew, newErr := time.Parse("2006-01-02 15:04:05 -0700 MST", newCert[1])
@@ -848,7 +1076,7 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 					ss.tlsCertCache[mh.GetId()] = mh.Data
 				}
 
-				oldCert := strings.Split(ss.tlsCertCache[mh.GetId()], "|")
+				oldCert := strings.SplitN(ss.tlsCertCache[mh.GetId()], "|", 3)
 				isCertChanged := false
 				expiresOld, oldErr := time.Parse("2006-01-02 15:04:05 -0700 MST", oldCert[1])
 				if oldErr != nil {
@@ -872,32 +1100,33 @@ func (ss *ServiceSentinel) processReport(r ReportData, serverShared *ServerClass
 					// 证书过期提醒
 					if expiresNew.Before(time.Now().AddDate(0, 0, 7)) {
 						expiresTimeStr := expiresNew.Format("2006-01-02 15:04:05")
-						errMsg = Localizer.Tf(
-							"The TLS certificate will expire within seven days. Expiration time: %s",
-							expiresTimeStr,
-						)
+						msg := FormatTLSExpiringNotification(serviceName, expiresTimeStr)
 
 						// 静音规则： 服务id+证书过期时间
 						// 用于避免多个监测点对相同证书同时报警
 						muteLabel := NotificationMuteLabel.ServiceTLS(mh.GetId(), fmt.Sprintf("expire_%s", expiresTimeStr))
-						NotificationShared.SendNotificationAsync(notificationGroupID, fmt.Sprintf("[TLS] %s %s", serviceName, errMsg), muteLabel)
+						NotificationShared.SendNotificationAsync(notificationGroupID, msg, muteLabel, serverExtForNotification(reporterServer)...)
 					}
 
 					// 证书变更提醒
 					if isCertChanged {
-						errMsg = Localizer.Tf(
-							"TLS certificate changed, old: issuer %s, expires at %s; new: issuer %s, expires at %s",
-							oldCert[0], expiresOld.Format("2006-01-02 15:04:05"), newCert[0], expiresNew.Format("2006-01-02 15:04:05"))
+						msg := FormatTLSChangedNotification(
+							serviceName,
+							oldCert[0],
+							expiresOld.Format("2006-01-02 15:04:05"),
+							newCert[0],
+							expiresNew.Format("2006-01-02 15:04:05"),
+						)
 
 						oldRaw, newRaw, serviceID := ss.tlsCertCache[mh.GetId()], mh.Data, mh.GetId()
 						muteLabel := NotificationMuteLabel.ServiceTLS(serviceID, fmt.Sprintf("change_%x", sha256.Sum256([]byte(newRaw))))
-						NotificationShared.sendNotificationAsync(notificationGroupID, fmt.Sprintf("[TLS] %s %s", serviceName, errMsg), muteLabel, func() {
+						NotificationShared.sendNotificationAsync(notificationGroupID, msg, muteLabel, func() {
 							ss.serviceResponseDataStoreLock.Lock()
 							if ss.serviceCurrentStatusData[serviceID] != nil && ss.tlsCertCache[serviceID] == oldRaw {
 								ss.tlsCertCache[serviceID] = newRaw
 							}
 							ss.serviceResponseDataStoreLock.Unlock()
-						})
+						}, serverExtForNotification(reporterServer)...)
 					}
 				}
 			}
@@ -925,12 +1154,12 @@ func delayCheck(r *ReportData, m map[uint64]*model.Server, ss *model.Service, mh
 	maxMuteLabel := NotificationMuteLabel.ServiceLatencyMax(mh.GetId())
 	if mh.Delay > ss.MaxLatency {
 		// 延迟超过最大值
-		msg := Localizer.Tf("[Latency] %s %2f > %2f, Reporter: %s", ss.Name, mh.Delay, ss.MaxLatency, reporterServer.Name)
-		NotificationShared.SendNotificationAsync(notificationGroupID, msg, minMuteLabel)
+		msg := FormatServiceLatencyNotification(ss.Name, reporterServer.Name, mh.Delay, ss.MaxLatency, true)
+		NotificationShared.SendNotificationAsync(notificationGroupID, msg, minMuteLabel, serverExtForNotification(reporterServer)...)
 	} else if mh.Delay < ss.MinLatency {
 		// 延迟低于最小值
-		msg := Localizer.Tf("[Latency] %s %2f < %2f, Reporter: %s", ss.Name, mh.Delay, ss.MinLatency, reporterServer.Name)
-		NotificationShared.SendNotificationAsync(notificationGroupID, msg, maxMuteLabel)
+		msg := FormatServiceLatencyNotification(ss.Name, reporterServer.Name, mh.Delay, ss.MinLatency, false)
+		NotificationShared.SendNotificationAsync(notificationGroupID, msg, maxMuteLabel, serverExtForNotification(reporterServer)...)
 	} else {
 		// 正常延迟， 清除静音缓存
 		NotificationShared.UnMuteNotification(notificationGroupID, minMuteLabel)
@@ -939,7 +1168,7 @@ func delayCheck(r *ReportData, m map[uint64]*model.Server, ss *model.Service, mh
 }
 
 func notifyCheck(r *ReportData, m map[uint64]*model.Server,
-	ss *model.Service, mh *pb.TaskResult, lastStatus, stateCode uint8, stateEpoch uint64) {
+	ss *model.Service, mh *pb.TaskResult, lastStatus, stateCode uint8, upPercent uint64, hasStats bool, stateEpoch uint64) {
 	// GHSA-jx78-55p5-rwv5: guard against concurrent server deletion (same TOCTOU
 	// class as the 2026-07-21 fix, a few dozen lines lower in the same worker).
 	// ServerShared has its own lock; m is a snapshot taken outside
@@ -951,10 +1180,16 @@ func notifyCheck(r *ReportData, m map[uint64]*model.Server,
 	isNeedSendNotification := ss.Notify && (lastStatus != 0 || stateCode == StatusDown)
 	if isNeedSendNotification && reporterServer != nil {
 		notificationGroupID := ss.NotificationGroupID
-		notificationMsg := Localizer.Tf("[%s] %s Reporter: %s, Error: %s", StatusCodeToString(stateCode), ss.Name, reporterServer.Name, mh.Data)
+		// Successful HTTPS results carry certificate metadata, not an error.
+		// The aggregate service status alone does not tell us if this probe failed.
+		var probeErr string
+		if !mh.Successful {
+			probeErr = mh.Data
+		}
+		notificationMsg := FormatServiceStateNotification(ss.Name, stateCode, reporterServer.Name, upPercent, hasStats, mh.Delay, probeErr)
 		muteLabel := fmt.Sprintf("%s:%d:%d", NotificationMuteLabel.ServiceStateChanged(mh.GetId()), stateCode, stateEpoch)
 
-		NotificationShared.SendServiceState(mh.GetId(), notificationGroupID, notificationMsg, muteLabel)
+		NotificationShared.SendServiceState(mh.GetId(), notificationGroupID, notificationMsg, muteLabel, serverExtForNotification(reporterServer)...)
 	}
 
 	// 判断是否需要触发任务
